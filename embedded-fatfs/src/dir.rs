@@ -22,6 +22,10 @@ use crate::time::TimeProvider;
 
 const LFN_PADDING: u16 = 0xFFFF;
 
+/// The most entries a directory can have. Microsoft FAT Specification: a directory must not be larger than
+/// 65,536 * 32 bytes.
+const MAX_DIR_ENTRIES: u32 = 65_536;
+
 pub(crate) enum DirRawStream<'a, IO: ReadWriteSeek, TP, OCC> {
     File(File<'a, IO, TP, OCC>),
     Root(DiskSlice<FsIoAdapter<'a, IO, TP, OCC>, FsIoAdapter<'a, IO, TP, OCC>>),
@@ -62,7 +66,15 @@ impl<IO: ReadWriteSeek, TP, OCC> IoBase for DirRawStream<'_, IO, TP, OCC> {
 impl<IO: ReadWriteSeek, TP: TimeProvider, OCC> Read for DirRawStream<'_, IO, TP, OCC> {
     async fn read(&mut self, buf: &mut [u8]) -> Result<usize, Self::Error> {
         match self {
-            DirRawStream::File(file) => file.read(buf).await,
+            DirRawStream::File(file) => {
+                let n = file.read(buf).await?;
+                // Only a chain that loops goes on past the limit, and without one it would be read forever
+                if n > 0 && file.offset() > MAX_DIR_ENTRIES * DIR_ENTRY_SIZE {
+                    error!("The cluster chain of a directory is too long");
+                    return Err(Error::CorruptedFileSystem);
+                }
+                Ok(n)
+            }
             DirRawStream::Root(raw) => raw.read(buf).await,
         }
     }
@@ -408,13 +420,15 @@ impl<'a, IO: ReadWriteSeek, TP: TimeProvider, OCC: OemCpConverter> Dir<'a, IO, T
         match r {
             // directory does not exist - create it
             DirEntryOrShortName::ShortName(short_name) => {
+                // checked before anything is allocated
+                validate_long_name(name)?;
                 // alloc cluster for directory data
                 let cluster = self.fs.alloc_cluster(None, true).await?;
                 let dir = Dir::new(DirRawStream::File(File::new(Some(cluster), None, self.fs)), self.fs);
                 // create special entries "." and ".."
                 let dot_sfn = ShortNameGenerator::generate_dot();
                 let sfn_entry = e.create_sfn_entry(dot_sfn, FileAttributes::DIRECTORY, Some(cluster));
-                dir.write_entry(".", sfn_entry).await?;
+                dir.write_records(Self::encode_lfn_utf16(""), sfn_entry).await?;
                 let dotdot_sfn = ShortNameGenerator::generate_dotdot();
                 // Per the spec, a ".." entry that points at the root directory point to cluster 0, not the root's actual cluster number.
                 //
@@ -427,11 +441,19 @@ impl<'a, IO: ReadWriteSeek, TP: TimeProvider, OCC: OemCpConverter> Dir<'a, IO, T
                 //
                 let parent_cluster = e.stream.first_cluster().filter(|&c| !self.fs.is_root_dir(c));
                 let sfn_entry = e.create_sfn_entry(dotdot_sfn, FileAttributes::DIRECTORY, parent_cluster);
-                dir.write_entry("..", sfn_entry).await?;
+                dir.write_records(Self::encode_lfn_utf16(""), sfn_entry).await?;
                 // create entry in parent directory, last so a power loss never leaves a directory without "." and ".."
                 let sfn_entry = e.create_sfn_entry(short_name, FileAttributes::DIRECTORY, Some(cluster));
-                let entry = e.write_entry(name, sfn_entry).await?;
-                Ok(entry.to_dir())
+                match e.write_entry(name, sfn_entry).await {
+                    Ok(entry) => Ok(entry.to_dir()),
+                    // The short name record is written last and did not fit, so nothing points at the cluster
+                    Err(Error::NotEnoughSpace) => {
+                        self.fs.free_cluster_chain(cluster).await?;
+                        Err(Error::NotEnoughSpace)
+                    }
+                    // The entry can be on the disk despite the error, so the cluster must stay allocated
+                    Err(err) => Err(err),
+                }
             }
             // directory already exists - return it
             DirEntryOrShortName::DirEntry(e) => Ok(e.to_dir()),
@@ -497,22 +519,11 @@ impl<'a, IO: ReadWriteSeek, TP: TimeProvider, OCC: OemCpConverter> Dir<'a, IO, T
         }
         // free long and short name entries first: if freeing the chain fails part way, the
         // remaining clusters are only leaked instead of still being referenced by a live entry
-        let mut stream = parent.stream.clone();
-        stream.seek(SeekFrom::Start(e.offset_range.0)).await?;
-        let num = ((e.offset_range.1 - e.offset_range.0) / u64::from(DIR_ENTRY_SIZE)) as usize;
-        for _ in 0..num {
-            let mut data = DirEntryData::deserialize(&mut stream).await?;
-            trace!("removing dir entry {:?}", data);
-            data.set_deleted();
-            stream.seek(SeekFrom::Current(-i64::from(DIR_ENTRY_SIZE))).await?;
-            data.serialize(&mut stream).await?;
-        }
-        // remove requires stream flush
-        stream.flush().await?;
+        parent.delete_records(e.offset_range).await?;
         // free data
         if let Some(n) = e.first_cluster() {
             self.fs.free_cluster_chain(n).await?;
-            stream.flush().await?;
+            self.fs.disk.borrow_mut().flush().await?;
         }
         Ok(())
     }
@@ -532,7 +543,8 @@ impl<'a, IO: ReadWriteSeek, TP: TimeProvider, OCC: OemCpConverter> Dir<'a, IO, T
     /// * `Error::NotFound` will be returned if `src_path` points to a non-existing directory entry or if `dst_path`
     ///   stripped from the last component does not point to an existing directory.
     /// * `Error::AlreadyExists` will be returned if `dst_path` points to an existing directory entry.
-    /// * `Error::InvalidInput` will be returned if the last component of `src_path` is "." or "..".
+    /// * `Error::InvalidInput` will be returned if the last component of `src_path` is "." or "..", or if the
+    ///   destination is inside the directory that `src_path` points to.
     /// * `Error::Io` will be returned if the underlying storage object returned an I/O error.
     pub async fn rename(
         &self,
@@ -559,7 +571,7 @@ impl<'a, IO: ReadWriteSeek, TP: TimeProvider, OCC: OemCpConverter> Dir<'a, IO, T
 
         // traverse destination path
         let mut split_dst = split_path(dst_path);
-        let mut e_dst = self.clone();
+        let mut e_dst = dst_dir.clone();
         loop {
             let (name, rest_opt) = split_dst;
             match rest_opt {
@@ -573,7 +585,38 @@ impl<'a, IO: ReadWriteSeek, TP: TimeProvider, OCC: OemCpConverter> Dir<'a, IO, T
             }
         }
 
-        e_src.rename_internal(split_src.0, &dst_dir, split_dst.0).await
+        e_src.rename_internal(split_src.0, &e_dst, split_dst.0).await
+    }
+
+    /// Whether this is the directory that starts at `cluster`, or is anywhere inside it.
+    async fn is_inside(&self, cluster: u32) -> Result<bool, Error<IO::Error>> {
+        let mut dir = self.clone();
+        // The ".." entries of a corrupted volume can form a loop. Brent's algorithm finds one by comparing each
+        // directory with an earlier one, which it replaces after 1, 2, 4... steps.
+        let mut earlier = None;
+        let mut steps = 0_u32;
+        let mut max_steps = 1_u32;
+        while let Some(current) = dir.stream.first_cluster().filter(|&c| !self.fs.is_root_dir(c)) {
+            if current == cluster {
+                return Ok(true);
+            }
+            if earlier == Some(current) {
+                error!("The .. entries of cluster {} form a loop", current);
+                return Err(Error::CorruptedFileSystem);
+            }
+            steps += 1;
+            if steps == max_steps {
+                earlier = Some(current);
+                steps = 0;
+                max_steps = max_steps.saturating_mul(2);
+            }
+            dir = match dir.find_entry("..", Some(true), None).await {
+                Ok(parent) => parent.to_dir(),
+                Err(Error::NotFound) => return Err(Error::CorruptedFileSystem),
+                Err(err) => return Err(err),
+            };
+        }
+        Ok(false)
     }
 
     async fn rename_internal(
@@ -605,6 +648,13 @@ impl<'a, IO: ReadWriteSeek, TP: TimeProvider, OCC: OemCpConverter> Dir<'a, IO, T
             // destionation file does not exist, short name has been generated
             DirEntryOrShortName::ShortName(short_name) => short_name,
         };
+        // A directory inside itself could not be reached from the root any more. A new name in the same directory cannot
+        // do that.
+        if let Some(cluster) = e.first_cluster().filter(|_| e.is_dir()) {
+            if dst_dir.stream.first_cluster() != self.stream.first_cluster() && dst_dir.is_inside(cluster).await? {
+                return Err(Error::InvalidInput);
+            }
+        }
         // A moved directory must have its ".." entry point to the new parent. Find it before anything is changed, so
         // an error leaves the disk as it was. A corrupted directory can have no ".." entry; then there is nothing to
         // update.
@@ -623,16 +673,7 @@ impl<'a, IO: ReadWriteSeek, TP: TimeProvider, OCC: OemCpConverter> Dir<'a, IO, T
         let sfn_entry = e.data.renamed(short_name);
         dst_dir.write_entry(dst_name, sfn_entry).await?;
         // free long and short name entries
-        let mut stream = self.stream.clone();
-        stream.seek(SeekFrom::Start(e.offset_range.0)).await?;
-        let num = ((e.offset_range.1 - e.offset_range.0) / u64::from(DIR_ENTRY_SIZE)) as usize;
-        for _ in 0..num {
-            let mut data = DirEntryData::deserialize(&mut stream).await?;
-            trace!("removing LFN entry {:?}", data);
-            data.set_deleted();
-            stream.seek(SeekFrom::Current(-i64::from(DIR_ENTRY_SIZE))).await?;
-            data.serialize(&mut stream).await?;
-        }
+        self.delete_records(e.offset_range).await?;
 
         // Like in `create_dir`, a ".." entry that points to the root directory contains cluster 0.
         if let Some(dotdot_entry) = dotdot_entry {
@@ -647,8 +688,8 @@ impl<'a, IO: ReadWriteSeek, TP: TimeProvider, OCC: OemCpConverter> Dir<'a, IO, T
             }
         }
 
-        // rename requires stream flush (no async drop :()
-        stream.flush().await?;
+        // rename requires a flush (no async drop :()
+        self.fs.disk.borrow_mut().flush().await?;
         Ok(())
     }
 
@@ -663,6 +704,9 @@ impl<'a, IO: ReadWriteSeek, TP: TimeProvider, OCC: OemCpConverter> Dir<'a, IO, T
                 // first unused entry - all remaining space can be used
                 if num_free == 0 {
                     first_free = i;
+                }
+                if first_free + num_entries > MAX_DIR_ENTRIES {
+                    return Err(Error::NotEnoughSpace);
                 }
                 let pos = u64::from(first_free * DIR_ENTRY_SIZE);
                 stream.seek(io::SeekFrom::Start(pos)).await?;
@@ -711,25 +755,18 @@ impl<'a, IO: ReadWriteSeek, TP: TimeProvider, OCC: OemCpConverter> Dir<'a, IO, T
         LfnBuffer {}
     }
 
-    #[allow(clippy::type_complexity)]
-    async fn alloc_and_write_lfn_entries(
-        &self,
-        lfn_utf16: &LfnBuffer,
-        short_name: &[u8; SFN_SIZE],
-    ) -> Result<(DirRawStream<'a, IO, TP, OCC>, u64), Error<IO::Error>> {
-        // get short name checksum
-        let lfn_chsum = lfn_checksum(short_name);
-        // create LFN entries generator
-        let lfn_iter = LfnEntriesGenerator::new(lfn_utf16.as_ucs2_units(), lfn_chsum);
-        // find space for new entries (multiple LFN entries and 1 SFN entry)
-        let num_entries = lfn_iter.len() as u32 + 1;
-        let mut stream = self.find_free_entries(num_entries).await?;
-        let start_pos = stream.seek(io::SeekFrom::Current(0)).await?;
-        // write LFN entries before SFN entry
-        for lfn_entry in lfn_iter {
-            lfn_entry.serialize(&mut stream).await?;
+    /// Marks the records from `start` up to `end`, in bytes into this directory, as deleted.
+    async fn delete_records(&self, (start, end): (u64, u64)) -> Result<(), Error<IO::Error>> {
+        let mut stream = self.stream.clone();
+        stream.seek(SeekFrom::Start(start)).await?;
+        for _ in 0..(end - start) / u64::from(DIR_ENTRY_SIZE) {
+            let mut data = DirEntryData::deserialize(&mut stream).await?;
+            trace!("removing dir entry {:?}", data);
+            data.set_deleted();
+            stream.seek(SeekFrom::Current(-i64::from(DIR_ENTRY_SIZE))).await?;
+            data.serialize(&mut stream).await?;
         }
-        Ok((stream, start_pos))
+        stream.flush().await
     }
 
     async fn write_entry(
@@ -741,20 +778,41 @@ impl<'a, IO: ReadWriteSeek, TP: TimeProvider, OCC: OemCpConverter> Dir<'a, IO, T
         // check if name doesn't contain unsupported characters
         validate_long_name(name)?;
         // convert long name to UTF-16
-        let lfn_utf16 = Self::encode_lfn_utf16(name);
-        let (mut stream, start_pos) = if name == "." || name == ".." {
-            // skip LFN entries for "." and ".." and only find space 1 SFN entry
-            let mut stream = self.find_free_entries(1).await?;
-            let start_pos = stream.seek(io::SeekFrom::Current(0)).await?;
-            (stream, start_pos)
-        } else {
-            // write LFN entries
-            self.alloc_and_write_lfn_entries(&lfn_utf16, raw_entry.name()).await?
-        };
-        // write short name entry
-        raw_entry.serialize(&mut stream).await?;
+        self.write_records(Self::encode_lfn_utf16(name), raw_entry).await
+    }
+
+    /// Writes an entry with a long name that is already checked, or without one if it is empty.
+    async fn write_records(
+        &self,
+        lfn_utf16: LfnBuffer,
+        raw_entry: DirFileEntryData,
+    ) -> Result<DirEntry<'a, IO, TP, OCC>, Error<IO::Error>> {
+        // get short name checksum
+        let lfn_chsum = lfn_checksum(raw_entry.name());
+        // create LFN entries generator
+        let lfn_iter = LfnEntriesGenerator::new(lfn_utf16.as_ucs2_units(), lfn_chsum);
+        // find space for new entries (multiple LFN entries and 1 SFN entry)
+        let num_entries = lfn_iter.len() as u32 + 1;
+        let mut stream = self.find_free_entries(num_entries).await?;
+        let start_pos = stream.seek(io::SeekFrom::Current(0)).await?;
+        // write LFN entries before SFN entry
+        let written = async {
+            for lfn_entry in lfn_iter {
+                lfn_entry.serialize(&mut stream).await?;
+            }
+            raw_entry.serialize(&mut stream).await
+        }
+        .await;
         // Get position directory stream after entries were written
         let end_pos = stream.seek(io::SeekFrom::Current(0)).await?;
+        if let Err(err) = written {
+            if let Error::NotEnoughSpace = err {
+                // The directory could not grow for all of the entries. The ones that did fit are LFN entries without a
+                // SFN entry, which would take up their space for good.
+                self.delete_records((start_pos, end_pos)).await?;
+            }
+            return Err(err);
+        }
         // Get current absolute position on the storage
         // Unwrapping is safe because abs_pos() returns None only if stream is at position 0. This is not
         // the case because an entry was just written
@@ -934,11 +992,11 @@ fn validate_long_name<E: IoError>(name: &str) -> Result<(), Error<E>> {
     if name.is_empty() {
         return Err(Error::InvalidFileNameLength);
     }
-    if name.len() > MAX_LONG_NAME_LEN {
+    if name.encode_utf16().count() > MAX_LONG_NAME_LEN {
         return Err(Error::InvalidFileNameLength);
     }
-    // reject names that are only dots and spaces, except the special "." and ".." entries
-    if name != "." && name != ".." && name.chars().all(|c| c == '.' || c == ' ') {
+    // reject names that are only dots and spaces, "." and ".." included: only `create_dir` makes those
+    if name.chars().all(|c| c == '.' || c == ' ') {
         return Err(Error::InvalidFileName);
     }
     // check if there are only valid characters
@@ -968,6 +1026,7 @@ pub(crate) struct LfnBuffer {
     ucs2_units: Vec<u16>,
 }
 
+/// In UTF-16 units
 const MAX_LONG_NAME_LEN: usize = 255;
 
 #[cfg(feature = "lfn")]

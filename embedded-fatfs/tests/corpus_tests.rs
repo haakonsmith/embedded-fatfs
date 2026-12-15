@@ -8,6 +8,7 @@
 
 mod corpus;
 
+use corpus::image::dirent;
 use corpus::{fsinfo, ls, mark_dirty, mount, write_a_file, Fat32Image};
 
 use embedded_io_async::{Read, Write};
@@ -97,6 +98,27 @@ async fn an_impossible_free_count_is_replaced_with_unknown() {
         UNKNOWN,
         "an impossible count was written back to the card"
     );
+}
+
+/// A free count can be wrong on a volume marked clean. One that a change shows to be wrong must be discarded.
+#[tokio::test]
+async fn a_free_count_shown_to_be_wrong_is_discarded() {
+    let pristine = corpus::formatted_fs::build().await;
+    let right = pristine.count_free_clusters();
+
+    // Claims a full volume, which an allocation disproves
+    let mut img = pristine.clone();
+    img.set_fsinfo_free_count(0);
+    let after = write_a_file(&img, "NEW.BIN", 4096).await;
+    assert_eq!(fsinfo(&after, FREE_COUNT), UNKNOWN);
+
+    // Claims an empty volume, which freeing the clusters of a file disproves
+    let mut img = pristine.clone();
+    img.set_fsinfo_free_count(img.geom().total_clusters);
+    let (fs, _buffer) = mount(&img).await;
+    fs.root_dir().remove("LOG.TXT").await.expect("remove");
+    let free = fs.stats().await.expect("stats").free_clusters();
+    assert_eq!(free, right + 1);
 }
 
 /// The hint must continue advancing correctly across repeated dirty mount cycles
@@ -339,6 +361,24 @@ async fn rename_rejects_dot_entries() {
     assert!(ls(&fs, "").await.iter().all(|n| n != "MOVED"));
 }
 
+/// A move into a directory follows `..` up to the root. On a corrupted volume these can form a loop, which is an error.
+#[tokio::test]
+async fn rename_into_a_loop_of_dotdot_entries_is_corrupted() {
+    let mut img = corpus::formatted_fs::build().await;
+    let data = img.dir_cluster("DATA");
+    let sub = img.dir_cluster("DATA/SUB");
+    let dotdot = img.sfn(data, "..");
+    img.set_entry_first_cluster(dotdot, sub);
+
+    let (fs, _bytes) = mount(&img).await;
+    let root = fs.root_dir();
+    let dir = root.create_dir("DIR").await.unwrap();
+    drop(dir);
+    let r = root.rename("DIR", &root, "DATA/SUB/DIR").await;
+    assert!(matches!(r, Err(embedded_fatfs::Error::CorruptedFileSystem)), "{r:?}");
+    assert!(ls(&fs, "").await.iter().any(|n| n == "DIR"));
+}
+
 // ############################################################################################################
 //                                           VALID CLUSTER CHECKING
 // ############################################################################################################
@@ -461,4 +501,92 @@ async fn an_out_of_range_link_in_a_chain_is_corrupted() {
             err
         );
     }
+}
+
+// ############################################################################################################
+//                                               DIRECTORY SIZE
+// ############################################################################################################
+
+/// The most entries a directory can have
+///
+/// Microsoft FAT Specification: a directory must not be larger than 65,536 * 32 bytes.
+const MAX_DIR_ENTRIES: usize = 65_536;
+
+/// Make `DATA/BIG` a directory with `used` entries in a chain of the most clusters a directory can have.
+async fn with_big_directory(used: usize) -> Fat32Image {
+    let mut entries = Vec::new();
+    for i in 0..used {
+        let mut entry = [0; 32];
+        entry[..11].copy_from_slice(format!("F{i:010}").as_bytes());
+        entries.extend_from_slice(&entry);
+    }
+    entries.resize(MAX_DIR_ENTRIES * 32, 0);
+
+    let (fs, buffer) = mount(&corpus::formatted_fs::build().await).await;
+    let mut file = fs.root_dir().create_file("DATA/BIG").await.unwrap();
+    file.write_all(&entries).await.unwrap();
+    file.flush().await.unwrap();
+    drop(file);
+    fs.unmount().await.unwrap();
+
+    let mut img = Fat32Image::parse(buffer.borrow().clone());
+    let entry = img.sfn(img.dir_cluster("DATA"), "BIG");
+    img.write(entry + dirent::ATTRS as u64, &[dirent::ATTR_DIRECTORY]);
+    img.set_entry_size(entry, 0);
+    img
+}
+
+/// A chain that loops, with no end of the directory in it, must not be read forever.
+#[tokio::test]
+async fn a_directory_chain_that_loops_is_corrupted() {
+    let mut img = corpus::formatted_fs::build().await;
+    let data = img.dir_cluster("DATA");
+    for slot in img.dir_slots(data) {
+        if img.entry(slot)[0] == 0 {
+            img.delete_entry(slot);
+        }
+    }
+    let last = *img.chain(data).last().unwrap();
+    img.fat_set_all(last, data);
+
+    let (fs, _buffer) = mount(&img).await;
+    let root = fs.root_dir();
+    let data = root.open_dir("DATA").await.unwrap();
+    let last = data.iter().collect().await.pop().unwrap();
+    assert!(matches!(last, Err(embedded_fatfs::Error::CorruptedFileSystem)), "iter");
+    let r = data.exists("NONE.TXT").await;
+    assert!(
+        matches!(r, Err(embedded_fatfs::Error::CorruptedFileSystem)),
+        "exists: {r:?}"
+    );
+    let r = data.create_file("NEW.TXT").await.err();
+    assert!(
+        matches!(r, Some(embedded_fatfs::Error::CorruptedFileSystem)),
+        "create_file: {r:?}"
+    );
+}
+
+#[tokio::test]
+async fn a_directory_of_the_most_entries_can_be_read() {
+    let img = with_big_directory(MAX_DIR_ENTRIES).await;
+    let (fs, _buffer) = mount(&img).await;
+
+    let names = ls(&fs, "DATA/BIG").await;
+    assert_eq!(names.len(), MAX_DIR_ENTRIES);
+}
+
+/// A directory must not grow to a size that cannot be read.
+#[tokio::test]
+async fn a_directory_does_not_grow_past_the_most_entries() {
+    let img = with_big_directory(MAX_DIR_ENTRIES - 2).await;
+    let (fs, buffer) = mount(&img).await;
+    let big = fs.root_dir().open_dir("DATA/BIG").await.unwrap();
+
+    // Takes 3 entries, and there are 2
+    let r = big.create_file("a long name.txt").await.err();
+    assert!(matches!(r, Some(embedded_fatfs::Error::NotEnoughSpace)), "{r:?}");
+    assert!(buffer.borrow()[..] == *img.as_bytes(), "the volume changed");
+
+    big.create_file("FITS.TXT").await.unwrap().flush().await.unwrap();
+    assert!(big.exists("FITS.TXT").await.unwrap());
 }

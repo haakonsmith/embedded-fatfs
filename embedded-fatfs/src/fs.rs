@@ -229,9 +229,14 @@ impl FsInfoSector {
         }
     }
 
-    fn map_free_clusters(&mut self, map_fn: impl Fn(u32) -> u32) {
+    /// Updates the free cluster count, if it is known. `map_fn` returns `None` when the change shows that the count was
+    /// wrong, and then it is not known any more.
+    fn map_free_clusters(&mut self, map_fn: impl Fn(u32) -> Option<u32>) {
         if let Some(n) = self.free_cluster_count {
-            self.free_cluster_count = Some(map_fn(n));
+            self.free_cluster_count = map_fn(n);
+            if self.free_cluster_count.is_none() {
+                warn!("free_cluster_count ({}) in fs_info was wrong", n);
+            }
             self.dirty = true;
         }
     }
@@ -528,17 +533,20 @@ impl<IO: ReadWriteSeek, TP, OCC> FileSystem<IO, TP, OCC> {
     pub(crate) async fn truncate_cluster_chain(&self, cluster: u32) -> Result<(), Error<IO::Error>> {
         let mut iter = self.cluster_iter(cluster);
         let num_free = iter.truncate().await?;
-        let mut fs_info = self.fs_info.borrow_mut();
-        fs_info.map_free_clusters(|n| n + num_free);
+        self.add_free_clusters(num_free);
         Ok(())
     }
 
     pub(crate) async fn free_cluster_chain(&self, cluster: u32) -> Result<(), Error<IO::Error>> {
         let mut iter = self.cluster_iter(cluster);
         let num_free = iter.free().await?;
-        let mut fs_info = self.fs_info.borrow_mut();
-        fs_info.map_free_clusters(|n| n + num_free);
+        self.add_free_clusters(num_free);
         Ok(())
+    }
+
+    fn add_free_clusters(&self, num_free: u32) {
+        let mut fs_info = self.fs_info.borrow_mut();
+        fs_info.map_free_clusters(|n| n.checked_add(num_free).filter(|&n| n <= self.total_clusters));
     }
 
     pub(crate) async fn alloc_cluster(&self, prev_cluster: Option<u32>, zero: bool) -> Result<u32, Error<IO::Error>> {
@@ -551,7 +559,7 @@ impl<IO: ReadWriteSeek, TP, OCC> FileSystem<IO, TP, OCC> {
         {
             let mut fs_info = self.fs_info.borrow_mut();
             fs_info.set_next_free_cluster(cluster + 1);
-            fs_info.map_free_clusters(|n| n - 1);
+            fs_info.map_free_clusters(|n| n.checked_sub(1));
         }
         if zero {
             let offset = self.offset_from_cluster(cluster)?;

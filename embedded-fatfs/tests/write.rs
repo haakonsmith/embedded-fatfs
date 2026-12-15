@@ -274,6 +274,16 @@ async fn test_dot_only_names(fs: FileSystem) {
             "create_dir({name:?})"
         );
     }
+    // The root directory has no "." and "..", and nothing can create them there.
+    for name in [".", ".."] {
+        let r = root_dir.create_file(name).await.err();
+        assert!(matches!(r, Some(embedded_fatfs::Error::InvalidFileName)), "{r:?}");
+        let r = root_dir.create_dir(name).await.err();
+        assert!(matches!(r, Some(embedded_fatfs::Error::InvalidFileName)), "{r:?}");
+        let r = root_dir.rename("short.txt", &root_dir, name).await;
+        assert!(matches!(r, Err(embedded_fatfs::Error::InvalidFileName)), "{r:?}");
+    }
+    assert!(root_dir.exists("short.txt").await.unwrap());
     // Leading dots and inner spaces are valid.
     root_dir.create_file(".hidden").await.unwrap().flush().await.unwrap();
     root_dir.create_file("a b.txt").await.unwrap().flush().await.unwrap();
@@ -334,6 +344,35 @@ async fn test_non_ascii_and_empty_names_fat32() {
     call_with_fs(test_non_ascii_and_empty_names, FAT32_IMG, 12).await
 }
 
+/// The limit for a name is 255 UTF-16 units, not bytes.
+async fn test_name_length_limit(fs: FileSystem) {
+    let root_dir = fs.root_dir();
+    for longest in ["x".repeat(255), "漢".repeat(255)] {
+        root_dir.create_file(&longest).await.unwrap().flush().await.unwrap();
+        let names = root_dir.iter().collect().await;
+        assert!(names.iter().any(|r| r.as_ref().unwrap().file_name() == longest));
+        root_dir.remove(&longest).await.unwrap();
+
+        let r = root_dir.create_file(&format!("{longest}x")).await.err();
+        assert!(matches!(r, Some(embedded_fatfs::Error::InvalidFileNameLength)), "{r:?}");
+    }
+}
+
+#[tokio::test]
+async fn test_name_length_limit_fat12() {
+    call_with_fs(test_name_length_limit, FAT12_IMG, 16).await
+}
+
+#[tokio::test]
+async fn test_name_length_limit_fat16() {
+    call_with_fs(test_name_length_limit, FAT16_IMG, 16).await
+}
+
+#[tokio::test]
+async fn test_name_length_limit_fat32() {
+    call_with_fs(test_name_length_limit, FAT32_IMG, 16).await
+}
+
 /// A full FAT12/16 root directory returns an error, and does not panic.
 ///
 /// The image is in memory, because a file-backed disk makes the many directory scans slow.
@@ -355,11 +394,26 @@ async fn test_full_root_dir(filename: &str) {
     assert!(matches!(err, embedded_fatfs::Error::NotEnoughSpace), "{err:?}");
     assert!(created > 0);
 
+    // Nor does a directory fit, and the cluster allocated for it is free again.
+    let free = fs.stats().await.unwrap().free_clusters();
+    let err = root_dir.create_dir("DIR").await.err();
+    assert!(matches!(err, Some(embedded_fatfs::Error::NotEnoughSpace)), "{err:?}");
+    assert_eq!(fs.stats().await.unwrap().free_clusters(), free);
+
     // The directory is still usable.
     let count = root_dir.iter().collect().await.iter().filter(|r| r.is_ok()).count();
     assert!(count >= created);
     root_dir.remove("F00000.TXT").await.unwrap();
     root_dir.create_file("AGAIN.TXT").await.unwrap().flush().await.unwrap();
+
+    // A name that takes more entries than there are at the end of the directory uses none of them.
+    root_dir.remove(&format!("F{:05}.TXT", created - 1)).await.unwrap();
+    let err = root_dir
+        .create_file("a name that takes more entries than are left.txt")
+        .await
+        .err();
+    assert!(matches!(err, Some(embedded_fatfs::Error::NotEnoughSpace)), "{err:?}");
+    root_dir.create_file("LAST.TXT").await.unwrap().flush().await.unwrap();
 }
 
 #[tokio::test]
@@ -569,6 +623,89 @@ async fn test_rename_file_fat32() {
     call_with_fs(test_rename_file, FAT32_IMG, 6).await
 }
 
+/// The destination path starts from the destination directory, and its directories are followed.
+async fn test_rename_to_path(fs: FileSystem) {
+    let root_dir = fs.root_dir();
+    let very_dir = root_dir.open_dir("very").await.unwrap();
+
+    // Only exists from `very`, not from the root
+    root_dir.rename("short.txt", &very_dir, "long/moved.txt").await.unwrap();
+    assert!(!root_dir.exists("short.txt").await.unwrap());
+    assert!(!very_dir.exists("moved.txt").await.unwrap());
+    assert!(root_dir.exists("very/long/moved.txt").await.unwrap());
+
+    very_dir
+        .rename("long/moved.txt", &root_dir, "very/long/path/again.txt")
+        .await
+        .unwrap();
+    assert!(!root_dir.exists("again.txt").await.unwrap());
+    assert!(root_dir.exists("very/long/path/again.txt").await.unwrap());
+
+    // Only exists from the root, not from `very`
+    let r = root_dir.rename("long.txt", &very_dir, "very/long.txt").await;
+    assert!(matches!(r, Err(embedded_fatfs::Error::NotFound)), "{r:?}");
+    assert!(root_dir.exists("long.txt").await.unwrap());
+}
+
+#[tokio::test]
+async fn test_rename_to_path_fat12() {
+    call_with_fs(test_rename_to_path, FAT12_IMG, 14).await
+}
+
+#[tokio::test]
+async fn test_rename_to_path_fat16() {
+    call_with_fs(test_rename_to_path, FAT16_IMG, 14).await
+}
+
+#[tokio::test]
+async fn test_rename_to_path_fat32() {
+    call_with_fs(test_rename_to_path, FAT32_IMG, 14).await
+}
+
+/// A directory moved into itself would not be reachable from the root any more.
+async fn test_rename_dir_into_itself(fs: FileSystem) {
+    let root_dir = fs.root_dir();
+    let very_dir = root_dir.open_dir("very").await.unwrap();
+    let path_dir = root_dir.open_dir("very/long/path").await.unwrap();
+
+    let results = [
+        root_dir.rename("very", &very_dir, "inside").await,
+        root_dir.rename("very", &path_dir, "inside").await,
+        root_dir.rename("very", &root_dir, "very/long/path/inside").await,
+        very_dir.rename("long", &path_dir, "inside").await,
+    ];
+    for r in results {
+        assert!(matches!(r, Err(embedded_fatfs::Error::InvalidInput)), "{r:?}");
+    }
+    assert!(root_dir.exists("very/long/path/test.txt").await.unwrap());
+    assert!(!path_dir.exists("inside").await.unwrap());
+
+    // Moves that go up, down into another directory, or nowhere, are fine.
+    very_dir.rename("long", &root_dir, "up").await.unwrap();
+    root_dir
+        .rename("up", &root_dir, "very-long-dir-name/down")
+        .await
+        .unwrap();
+    root_dir.rename("very", &root_dir, "renamed").await.unwrap();
+    assert!(root_dir.exists("very-long-dir-name/down/path/test.txt").await.unwrap());
+    assert!(root_dir.exists("renamed").await.unwrap());
+}
+
+#[tokio::test]
+async fn test_rename_dir_into_itself_fat12() {
+    call_with_fs(test_rename_dir_into_itself, FAT12_IMG, 15).await
+}
+
+#[tokio::test]
+async fn test_rename_dir_into_itself_fat16() {
+    call_with_fs(test_rename_dir_into_itself, FAT16_IMG, 15).await
+}
+
+#[tokio::test]
+async fn test_rename_dir_into_itself_fat32() {
+    call_with_fs(test_rename_dir_into_itself, FAT32_IMG, 15).await
+}
+
 async fn test_new_from_context_rejects_stale_context(fs: FileSystem) {
     let root_dir = fs.root_dir();
     let file = root_dir.open_file("short.txt").await.unwrap();
@@ -719,6 +856,31 @@ async fn test_multiple_files_in_directory_fat16() {
 #[tokio::test]
 async fn test_multiple_files_in_directory_fat32() {
     call_with_fs(&test_multiple_files_in_directory, FAT32_IMG, 8).await
+}
+
+/// A directory that cannot be created must not keep the cluster allocated for it.
+async fn test_failed_create_dir_frees_its_cluster(fs: FileSystem) {
+    let root_dir = fs.root_dir();
+    let free = fs.stats().await.unwrap().free_clusters();
+    for name in ["a:b", "...", "", &"x".repeat(256)] {
+        assert!(root_dir.create_dir(name).await.is_err(), "create_dir({name:?})");
+        assert_eq!(fs.stats().await.unwrap().free_clusters(), free, "create_dir({name:?})");
+    }
+}
+
+#[tokio::test]
+async fn test_failed_create_dir_frees_its_cluster_fat12() {
+    call_with_fs(test_failed_create_dir_frees_its_cluster, FAT12_IMG, 13).await
+}
+
+#[tokio::test]
+async fn test_failed_create_dir_frees_its_cluster_fat16() {
+    call_with_fs(test_failed_create_dir_frees_its_cluster, FAT16_IMG, 13).await
+}
+
+#[tokio::test]
+async fn test_failed_create_dir_frees_its_cluster_fat32() {
+    call_with_fs(test_failed_create_dir_frees_its_cluster, FAT32_IMG, 13).await
 }
 
 async fn read_to_end<IO: embedded_io_async::Read>(io: &mut IO) -> Result<Vec<u8>, IO::Error> {
