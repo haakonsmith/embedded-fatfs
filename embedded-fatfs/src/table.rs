@@ -18,7 +18,7 @@ pub const RESERVED_FAT_ENTRIES: u32 = 2;
 
 #[cfg_attr(feature = "defmt", derive(defmt::Format))]
 #[derive(Copy, Clone, Eq, PartialEq, Debug)]
-enum FatValue {
+pub(crate) enum FatValue {
     Free,
     Data(u32),
     Bad,
@@ -63,7 +63,7 @@ trait FatTrait {
         Error<E>: From<S::Error> + From<ReadExactError<S::Error>>;
 }
 
-async fn read_fat<S, E>(fat: &mut S, fat_type: FatType, cluster: u32) -> Result<FatValue, Error<E>>
+pub(crate) async fn read_fat<S, E>(fat: &mut S, fat_type: FatType, cluster: u32) -> Result<FatValue, Error<E>>
 where
     S: Read + Seek,
     E: IoError,
@@ -76,7 +76,12 @@ where
     }
 }
 
-async fn write_fat<S, E>(fat: &mut S, fat_type: FatType, cluster: u32, value: FatValue) -> Result<(), Error<E>>
+pub(crate) async fn write_fat<S, E>(
+    fat: &mut S,
+    fat_type: FatType,
+    cluster: u32,
+    value: FatValue,
+) -> Result<(), Error<E>>
 where
     S: Read + Write + Seek,
     E: IoError,
@@ -195,6 +200,30 @@ where
         FatType::Fat32 => val & (1 << 26) == 0,
     };
     Ok(FsStatusFlags { dirty, io_error })
+}
+
+/// Clears the dirty flag in the second entry of the FAT, if it is set. This crate keeps its own flag in the boot sector,
+/// but other systems set this one.
+pub(crate) async fn mark_fat_clean<S, E>(fat: &mut S, fat_type: FatType) -> Result<(), Error<E>>
+where
+    S: Read + Write + Seek,
+    E: IoError,
+    Error<E>: From<S::Error> + From<ReadExactError<S::Error>>,
+{
+    if !read_fat_flags(fat, fat_type).await?.dirty {
+        return Ok(());
+    }
+    match fat_type {
+        FatType::Fat12 => Ok(()),
+        FatType::Fat16 => {
+            let value = Fat16::get_raw(fat, 1).await?;
+            Fat16::set_raw(fat, 1, value | 1 << 15).await
+        }
+        FatType::Fat32 => {
+            let value = Fat32::get_raw(fat, 1).await?;
+            Fat32::set_raw(fat, 1, value | 1 << 27).await
+        }
+    }
 }
 
 pub(crate) async fn count_free_clusters<S, E>(

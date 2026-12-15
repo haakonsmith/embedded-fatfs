@@ -23,6 +23,10 @@ use crate::table::{
 };
 use crate::time::{DefaultTimeProvider, TimeProvider};
 
+mod check;
+
+pub use check::CheckReport;
+
 // FAT implementation based on:
 //   http://wiki.osdev.org/FAT
 //   https://www.win.tue.nl/~aeb/linux/fs/fat/fat-1.html
@@ -104,7 +108,7 @@ impl FsStatusFlags {
         self.io_error
     }
 
-    fn encode(self) -> u8 {
+    pub(crate) fn encode(self) -> u8 {
         let mut res = 0_u8;
         if self.dirty {
             res |= 1;
@@ -705,7 +709,8 @@ impl<IO: ReadWriteSeek, TP, OCC> FileSystem<IO, TP, OCC> {
     ///
     /// The flag stays set if the volume was dirty when it was mounted, or if a change to it failed with an error since
     /// then, even if it worked when it was repeated. Such an error can leave clusters that belong to no file, which
-    /// take up space but damage nothing. Only a disk check finds these, and clears the flag.
+    /// take up space but damage nothing. Only [`repair`](Self::repair), or a disk check on another system, finds these
+    /// and clears the flag.
     ///
     /// # Errors
     ///

@@ -287,6 +287,9 @@ async fn run(fat_type: FatType, size: usize) {
             step(&fs, &mut model, &mut rng, &what).await;
             if i % 50 == 49 {
                 assert_volume_is(&fs, &model, &what).await;
+                let mut buffer_for_check = vec![0; fs.check_buffer_size()];
+                let found = fs.check(&mut buffer_for_check).await.unwrap();
+                assert!(found.is_clean(), "{what}: {found:#?}");
                 fs.unmount().await.unwrap();
                 if fat_type == FatType::Fat32 {
                     let img = Fat32Image::parse(buffer.borrow().clone());

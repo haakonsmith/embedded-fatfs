@@ -125,6 +125,16 @@ impl Volume {
             for path in PATHS {
                 files.push((*path, read_file(&fs, path).await));
             }
+
+            // A repair keeps every file that was there, though only one of the two entries that a rename leaves
+            let (repaired, report) = corpus::repair(&img).await;
+            assert_eq!((report.unrepaired, report.shortened_directories), (0, 0), "{at}");
+            let (fs, _) = mount(&repaired).await;
+            for (path, content) in &files {
+                let after = read_file(&fs, path).await;
+                let second_entry = report.removed_entries == 1 && after.is_none();
+                assert!(after == *content || second_entry, "{at}: the repair changed {path}");
+            }
             crashes.push(Crash { at, files });
         }
         assert_eq!(check_structure(&img), [], "after the operation");

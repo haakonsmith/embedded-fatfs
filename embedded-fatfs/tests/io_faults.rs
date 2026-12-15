@@ -385,6 +385,33 @@ impl Checker<'_> {
         }
         let tree = self.mount_and_read(changes, what).await;
         self.assert_in_between(&tree, what);
+        self.check_repair(changes, &tree, what).await;
+    }
+
+    /// Checks that a repair keeps what is on a disk as the fault left it, and leaves nothing to repair.
+    async fn check_repair(&mut self, changes: &Changes, before: &Tree, what: &str) {
+        let medium = Medium::with_changes(&self.volume.bytes, changes.clone());
+        let mut fs = try_mount::<Stream>(&medium).await.unwrap();
+        let mut uses = vec![0; fs.check_buffer_size()];
+        let report = fs.repair(&mut uses).await.unwrap();
+        assert_eq!(report.unrepaired, 0, "{what}");
+        drop(fs);
+
+        let repaired = medium.borrow().changes().clone();
+        if let Some((problems, dirty)) = self.problems(&repaired) {
+            assert_eq!(problems, [], "{what}: after {report:#?}");
+            assert!(!dirty, "{what}: still marked dirty after the repair");
+        }
+        let after = self.mount_and_read(&repaired, what).await;
+        let lost: Vec<_> = before.iter().filter(|&(path, c)| after.get(path) != Some(c)).collect();
+        // Of the two entries that a rename leaves, one goes, with the paths of everything in it
+        assert!(
+            lost.is_empty() || (self.op.is_rename() && report.removed_entries == 1),
+            "{what}: the repair lost {:?}",
+            lost.iter().map(|(path, _)| path).collect::<Vec<_>>()
+        );
+        let names = |tree: &Tree| tree.values().flatten().cloned().collect::<HashSet<_>>();
+        assert!(names(before) == names(&after), "{what}: the repair lost a file");
     }
 
     /// Checks that a rename that failed left one entry, not two that share their clusters. Removing either of those, as a

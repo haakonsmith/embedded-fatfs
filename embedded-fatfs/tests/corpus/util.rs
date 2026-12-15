@@ -5,7 +5,7 @@ use embedded_io_async::Write;
 use super::formatted_fs::MemDisk;
 use super::Fat32Image;
 
-use embedded_fatfs::{FsOptions, LossyOemCpConverter, NullTimeProvider};
+use embedded_fatfs::{CheckReport, FsOptions, LossyOemCpConverter, NullTimeProvider};
 
 pub type FileSystem = embedded_fatfs::FileSystem<MemDisk, NullTimeProvider, LossyOemCpConverter>;
 
@@ -96,4 +96,36 @@ pub async fn ls(fs: &FileSystem, path: &str) -> Vec<String> {
         .collect();
     names.sort();
     names
+}
+
+/// Repair `img`, and return the resulting image with the report.
+///
+/// Whatever the damage, a check must change nothing and find what the repair then repairs, and a repaired volume must
+/// have nothing left to find, unless the repair says so.
+pub async fn repair(img: &Fat32Image) -> (Fat32Image, CheckReport) {
+    let (mut fs, buffer) = mount(img).await;
+    let mut uses = vec![0xAA; fs.check_buffer_size()];
+
+    let found = fs.check(&mut uses).await.expect("check");
+    assert!(*buffer.borrow() == img.as_bytes(), "a check changed the volume");
+    let report = fs.repair(&mut uses).await.expect("repair");
+    assert_eq!(found, report, "the check found something else");
+
+    let repaired = Fat32Image::parse(buffer.borrow().clone());
+    let again = fs.repair(&mut uses).await.expect("repair again");
+    assert!(
+        *buffer.borrow() == repaired.as_bytes(),
+        "a second repair changed the volume: {report:#?} {again:#?}"
+    );
+    let dirty = fs.read_status_flags().await.expect("flags").dirty();
+    drop(fs);
+    if report.unrepaired == 0 {
+        assert!(again.is_clean(), "after the repair: {again:#?}");
+        assert_eq!(super::verify::check(&repaired), [], "after {report:#?}");
+        assert!(!dirty || repaired.read(0x41, 1)[0] & 1 == 0, "still marked dirty");
+    } else {
+        assert_eq!(again.unrepaired, report.unrepaired);
+        assert!(repaired.read(0x41, 1)[0] & 1 != 0, "marked clean");
+    }
+    (repaired, report)
 }

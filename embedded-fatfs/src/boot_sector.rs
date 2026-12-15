@@ -336,6 +336,12 @@ impl BiosParameterBlock {
         FsStatusFlags::decode(self.reserved_1)
     }
 
+    pub(crate) fn clear_dirty_flag(&mut self) {
+        let mut flags = self.status_flags();
+        flags.dirty = false;
+        self.reserved_1 = flags.encode();
+    }
+
     pub(crate) fn is_fat32(&self) -> bool {
         // because this field must be zero on FAT32, and
         // because it must be non-zero on FAT12/FAT16,

@@ -17,6 +17,7 @@ A FAT filesystem library implemented in Rust. Built on the shoulders of the amaz
 * rename/move file or directory
 * read/write file timestamps (updated automatically if `chrono` feature is enabled)
 * format volume
+* check a volume for damage, and repair it
 * FAT12, FAT16, FAT32 compatibility
 * LFN (Long File Names) extension is supported
 * `no_std` environment support
