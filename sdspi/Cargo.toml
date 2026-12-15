@@ -19,3 +19,8 @@ defmt = { version = "0.3", optional = true }
 log = ["dep:log"]
 # enable defmt support
 defmt = ["dep:defmt"]
+
+[dev-dependencies]
+block-device-adapters = { path = "../block-device-adapters" }
+embedded-fatfs = { path = "../embedded-fatfs", features = ["dirty-file-panic"] }
+embedded-io-async = "0.7.0"

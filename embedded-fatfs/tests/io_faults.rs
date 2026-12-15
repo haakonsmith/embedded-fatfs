@@ -28,7 +28,7 @@ use embedded_fatfs::{
 };
 use embedded_io_async::{Read, Seek, SeekFrom, Write};
 
-use corpus::faulty_disk::{Changes, Fault, FaultyCard, FaultyStream, Medium, BLOCK};
+use corpus::faulty_disk::{Call, Changes, Fault, FaultyCard, FaultyStream, Medium, BLOCK};
 use corpus::formatted_fs::{file_content, MemDisk};
 use corpus::verify::{check_structure, Problem};
 use corpus::Fat32Image;
@@ -117,9 +117,13 @@ const FILES: &[(&str, usize)] = &[
 ];
 
 async fn volume(fat_type: FatType) -> Volume {
+    volume_with_clusters(fat_type, CLUSTER).await
+}
+
+async fn volume_with_clusters(fat_type: FatType, cluster: usize) -> Volume {
     let size = match fat_type {
         FatType::Fat12 => 2 << 20,
-        FatType::Fat16 => 8 << 20,
+        FatType::Fat16 => cluster << 14,
         FatType::Fat32 => 40 << 20,
     };
     // Stale data in the free space, as on a used card
@@ -127,7 +131,7 @@ async fn volume(fat_type: FatType) -> Volume {
     let buffer = disk.buffer();
     let options = FormatVolumeOptions::new()
         .fat_type(fat_type)
-        .bytes_per_cluster(CLUSTER as u32);
+        .bytes_per_cluster(cluster as u32);
     embedded_fatfs::format_volume(&mut disk, options).await.unwrap();
 
     let mut disk = MemDisk::clone(&disk);
@@ -221,6 +225,8 @@ enum Op {
     Create,
     Overwrite,
     Append,
+    /// Writes many blocks with one call, over the end of the file
+    WriteLarge,
     Truncate,
     Replace,
     Remove,
@@ -261,6 +267,7 @@ impl Op {
             }
             Self::Overwrite => write_at(root.open_file("LOG.BIN").await?, 300, &data(1100)).await,
             Self::Append => write_at(root.open_file("LOG.BIN").await?, 2000, &data(1100)).await,
+            Self::WriteLarge => write_at(root.open_file("LOG.BIN").await?, 0, &data(20_000)).await,
             Self::Truncate => {
                 let mut file = root.open_file("LOG.BIN").await?;
                 file.seek(SeekFrom::Start(600)).await?;
@@ -920,6 +927,26 @@ async fn format_on_a_card() {
 async fn format_on_a_stream() {
     for fat_type in [FatType::Fat12, FatType::Fat16, FatType::Fat32] {
         fail_format::<Stream>(&volume(fat_type).await).await;
+    }
+}
+
+/// With 512 bytes a cluster, the card never gets more than one block at a time.
+#[tokio::test]
+async fn several_blocks_at_once_on_a_card() {
+    for fat_type in [FatType::Fat12, FatType::Fat16] {
+        let volume = volume_with_clusters(fat_type, 4 * BLOCK).await;
+
+        let medium = Medium::new(&volume.bytes);
+        let fs = try_mount::<Card>(&medium).await.unwrap();
+        medium.borrow_mut().forget_calls();
+        Op::WriteLarge.run(&fs).await.unwrap();
+        let is_several = |call: &Call| matches!(call, Call::Write(len) if *len > BLOCK);
+        assert!(medium.borrow().calls().iter().any(is_several));
+        drop(fs);
+
+        for op in [Op::WriteLarge, Op::Create, Op::Replace, Op::WriteAndRetry, Op::ReadTree] {
+            fail_every_call::<Card>(&volume, op).await;
+        }
     }
 }
 

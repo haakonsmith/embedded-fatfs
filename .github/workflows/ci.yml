@@ -65,3 +65,13 @@ jobs:
       - name: Test block-device-adapters
         run: cargo test -p block-device-adapters --verbose
         if: ${{ matrix.run_tests }}
+
+      - name: Build sdspi (all feature combinations)
+        run: |
+          cargo build -p sdspi
+          cargo build -p sdspi --features defmt
+          cargo build -p sdspi --features log
+
+      - name: Test sdspi
+        run: cargo test -p sdspi --verbose
+        if: ${{ matrix.run_tests }}

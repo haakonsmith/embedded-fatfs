@@ -45,11 +45,29 @@ pub struct Card {
     pub csd: CSD<SD>,
 }
 
+#[cfg(feature = "defmt")]
+impl defmt::Format for Card {
+    fn format(&self, fmt: defmt::Formatter) {
+        // The registers only implement `Debug`
+        defmt::write!(fmt, "{}", defmt::Debug2Format(self));
+    }
+}
+
 impl Card {
     /// Size in bytes
     pub fn size(&self) -> u64 {
-        // SDHC / SDXC / SDUC
-        u64::from(self.csd.block_count()) * 512
+        self.csd.card_size()
+    }
+
+    /// Where a block is, in the unit that commands to this card take
+    fn address(&self, block: u32) -> u32 {
+        if self.ocr.high_capacity() {
+            block
+        } else {
+            // Cards of standard capacity count in bytes. A block that is too far for that must not wrap around to one
+            // that exists, and the card refuses this address.
+            block.saturating_mul(512)
+        }
     }
 }
 
@@ -91,6 +109,9 @@ where
     spi: SPI,
     delay: D,
     card: Option<Card>,
+    /// Whether the card waits for a command. This is not known after an error, or if the future of a read or write was
+    /// dropped before its end.
+    waits_for_command: bool,
     _align: PhantomData<ALIGN>,
 }
 
@@ -105,6 +126,7 @@ where
             spi,
             delay,
             card: None,
+            waits_for_command: false,
             _align: PhantomData,
         }
     }
@@ -112,6 +134,8 @@ where
     /// To comply with the SD card spec, [sd_init] must be called between powerup and calling this function.
     pub async fn init(&mut self) -> Result<(), Error> {
         let r = async {
+            self.waits_for_command = false;
+            self.end_data().await?;
             with_timeout(self.delay.clone(), 1000, async {
                 loop {
                     let r = self.cmd(idle()).await?;
@@ -182,6 +206,13 @@ where
             })
             .await??;
 
+            if !card.ocr.high_capacity() {
+                let r = self.cmd(set_block_length(512)).await?;
+                if r != R1_READY_STATE {
+                    return Err(Error::RegisterError(r));
+                }
+            }
+
             trace!("send_csd");
             let r = self.cmd(send_csd(card.rca as u16)).await?;
             if r != R1_READY_STATE {
@@ -204,6 +235,7 @@ where
             debug!("Found card with size: {}bytes", card.size());
 
             self.card = Some(card);
+            self.waits_for_command = true;
 
             Ok(())
         }
@@ -218,15 +250,23 @@ where
         data: &mut [Aligned<ALIGN, [u8; SIZE]>],
     ) -> Result<(), Error> {
         let r = async {
+            let address = self
+                .card
+                .ok_or(Error::NotInitialized)?
+                .address(block_address);
+            self.prepare().await?;
             if data.len() == 1 {
-                self.cmd(read_single_block(block_address)).await?;
+                self.data_cmd(read_single_block(address)).await?;
                 self.read_data(&mut data[0][..]).await?;
+                self.waits_for_command = true;
             } else {
-                self.cmd(read_multiple_blocks(block_address)).await?;
+                self.data_cmd(read_multiple_blocks(address)).await?;
                 for block in data {
                     self.read_data(&mut block[..]).await?;
                 }
-                self.cmd(stop_transmission()).await?;
+                // The data is there and its checksums are right, so a card that does not stop is only a problem for
+                // what comes next
+                self.waits_for_command = self.cmd(stop_transmission()).await? == R1_READY_STATE;
             }
             Ok(())
         }
@@ -243,17 +283,14 @@ where
         data: &[Aligned<ALIGN, [u8; SIZE]>],
     ) -> Result<(), Error> {
         let r = async {
+            let address = self
+                .card
+                .ok_or(Error::NotInitialized)?
+                .address(block_address);
+            self.prepare().await?;
             if data.len() == 1 {
-                self.cmd(write_single_block(block_address)).await?;
+                self.data_cmd(write_single_block(address)).await?;
                 self.write_data(DATA_START_BLOCK, &data[0][..]).await?;
-                self.wait_idle().await?;
-                // check status, in SD SPI mode, the status is two bytes
-                if self.cmd(sd_status()).await? != 0 {
-                    return Err(Error::WriteError);
-                }
-                if self.read_byte().await? != 0 {
-                    return Err(Error::WriteError);
-                }
             } else {
                 // Try sending ACMD23 _before_ write.
                 // This will pre-erase blocks to improve write performance.
@@ -262,7 +299,7 @@ where
                 self.acmd(cmd::<R1>(0x17, data.len() as u32)).await?;
                 self.wait_idle().await?;
 
-                self.cmd(write_multiple_blocks(block_address)).await?;
+                self.data_cmd(write_multiple_blocks(address)).await?;
                 for block in data {
                     self.wait_idle().await?;
                     self.write_data(WRITE_MULTIPLE_TOKEN, &block[..]).await?;
@@ -273,7 +310,20 @@ where
                     .write(&[STOP_TRAN_TOKEN])
                     .await
                     .map_err(|_| Error::SpiError)?;
+                // The card can take a byte before it shows that it is busy. Without this it looks idle, and the next
+                // command is lost.
+                self.read_byte().await?;
             }
+            // Storing the data can still fail after the card accepted it, which only the status tells
+            self.wait_idle().await?;
+            // check status, in SD SPI mode, the status is two bytes
+            if self.cmd(sd_status()).await? != 0 {
+                return Err(Error::WriteError);
+            }
+            if self.read_byte().await? != 0 {
+                return Err(Error::WriteError);
+            }
+            self.waits_for_command = true;
             Ok(())
         }
         .await;
@@ -285,6 +335,37 @@ where
 
     pub async fn size(&mut self) -> Result<u64, Error> {
         Ok(self.card.ok_or(Error::NotInitialized)?.size())
+    }
+
+    /// Makes sure that the card waits for a command. To be called before a read or a write, which sets
+    /// `waits_for_command` again when it ended well.
+    ///
+    /// After an error the card can still be in the middle of something: a command or a block that it got in part, a
+    /// block that it sends, or more blocks that it expects.
+    async fn prepare(&mut self) -> Result<(), Error> {
+        if core::mem::replace(&mut self.waits_for_command, false) {
+            return Ok(());
+        }
+        self.end_data().await?;
+        // Ends a read or a write of multiple blocks. The card refuses this if there is none.
+        self.cmd(stop_transmission()).await?;
+        self.wait_idle().await?;
+        // Reading the status clears the errors in it, which are about what was before
+        self.cmd(sd_status()).await?;
+        self.read_byte().await?;
+        Ok(())
+    }
+
+    /// Goes on for as long as the longest thing the card can be in the middle of, which is a block with its token,
+    /// checksum, and response. The card refuses a block that ends in this, as its checksum is wrong.
+    async fn end_data(&mut self) -> Result<(), Error> {
+        for _ in 0..17 {
+            self.spi
+                .transfer_in_place(&mut [0xFF; 32])
+                .await
+                .map_err(|_| Error::SpiError)?;
+        }
+        Ok(())
     }
 
     async fn read_data(&mut self, buffer: &mut [u8]) -> Result<(), Error> {
@@ -381,6 +462,14 @@ where
         .await??;
 
         Ok(byte)
+    }
+
+    /// Sends a command that blocks of data follow. If the card refuses it, there must not be any data either.
+    async fn data_cmd<R: Resp>(&mut self, cmd: Cmd<R>) -> Result<(), Error> {
+        match self.cmd(cmd).await? {
+            R1_READY_STATE => Ok(()),
+            r => Err(Error::RegisterError(r)),
+        }
     }
 
     async fn acmd<R: Resp>(&mut self, cmd: Cmd<R>) -> Result<u8, Error> {
