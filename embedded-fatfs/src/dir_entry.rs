@@ -14,7 +14,7 @@ use crate::dir::{Dir, DirRawStream};
 use crate::error::{Error, IoError, ReadExactError};
 use crate::file::File;
 use crate::fs::{FatType, FileSystem, OemCpConverter, ReadWriteSeek};
-use crate::io::{self, Read, ReadLeExt, Write};
+use crate::io::{self, Read, Write};
 use crate::time::{Date, DateTime};
 use crate::FileContext;
 
@@ -399,61 +399,51 @@ impl DirEntryData {
         }
     }
 
+    /// Reads a record in one call. A scan of a directory reads every record in it, and each call goes through all of the
+    /// layers below.
     pub(crate) async fn deserialize<E: IoError, R: Read<Error = Error<E>>>(rdr: &mut R) -> Result<Self, Error<E>> {
         trace!("DirEntryData::deserialize");
-        let mut name = [0; SFN_SIZE];
-        match rdr.read_exact(&mut name).await {
-            Err(ReadExactError::UnexpectedEof) => {
-                // entries can occupy all clusters of directory so there is no zero entry at the end
-                // handle it here by returning non-existing empty entry
-                return Ok(DirEntryData::File(DirFileEntryData::default()));
-            }
-            Err(err) => {
-                return Err(err.into());
-            }
-            Ok(_) => {}
+        let mut bytes = [0; DIR_ENTRY_SIZE as usize];
+        match rdr.read_exact(&mut bytes).await {
+            Ok(()) => Ok(Self::from_bytes(&bytes)),
+            // entries can occupy all clusters of directory so there is no zero entry at the end
+            // handle it here by returning non-existing empty entry
+            Err(ReadExactError::UnexpectedEof) => Ok(DirEntryData::File(DirFileEntryData::default())),
+            Err(err) => Err(err.into()),
         }
-        let attrs = FileAttributes::from_bits_truncate(rdr.read_u8().await?);
-        if attrs & FileAttributes::LFN == FileAttributes::LFN {
-            // read long name entry
-            let mut data = DirLfnEntryData {
-                attrs,
-                ..DirLfnEntryData::default()
-            };
-            // divide the name into order and LFN name_0
-            data.order = name[0];
-            for (dst, src) in data.name_0.iter_mut().zip(name[1..].chunks_exact(2)) {
-                // unwrap cannot panic because src has exactly 2 values
-                *dst = u16::from_le_bytes(src.try_into().unwrap());
-            }
+    }
 
-            data.entry_type = rdr.read_u8().await?;
-            data.checksum = rdr.read_u8().await?;
-            for x in &mut data.name_1 {
-                *x = rdr.read_u16_le().await?;
-            }
-            data.reserved_0 = rdr.read_u16_le().await?;
-            for x in &mut data.name_2 {
-                *x = rdr.read_u16_le().await?;
-            }
-            Ok(DirEntryData::Lfn(data))
+    fn from_bytes(bytes: &[u8; DIR_ENTRY_SIZE as usize]) -> Self {
+        let u16_at = |at: usize| u16::from_le_bytes([bytes[at], bytes[at + 1]]);
+        let attrs = FileAttributes::from_bits_truncate(bytes[11]);
+        if attrs & FileAttributes::LFN == FileAttributes::LFN {
+            DirEntryData::Lfn(DirLfnEntryData {
+                order: bytes[0],
+                name_0: core::array::from_fn(|i| u16_at(1 + 2 * i)),
+                attrs,
+                entry_type: bytes[12],
+                checksum: bytes[13],
+                name_1: core::array::from_fn(|i| u16_at(14 + 2 * i)),
+                reserved_0: u16_at(26),
+                name_2: core::array::from_fn(|i| u16_at(28 + 2 * i)),
+            })
         } else {
-            // read short name entry
-            let data = DirFileEntryData {
+            let mut name = [0; SFN_SIZE];
+            name.copy_from_slice(&bytes[..SFN_SIZE]);
+            DirEntryData::File(DirFileEntryData {
                 name,
                 attrs,
-                reserved_0: rdr.read_u8().await?,
-                create_time_0: rdr.read_u8().await?,
-                create_time_1: rdr.read_u16_le().await?,
-                create_date: rdr.read_u16_le().await?,
-                access_date: rdr.read_u16_le().await?,
-                first_cluster_hi: rdr.read_u16_le().await?,
-                modify_time: rdr.read_u16_le().await?,
-                modify_date: rdr.read_u16_le().await?,
-                first_cluster_lo: rdr.read_u16_le().await?,
-                size: rdr.read_u32_le().await?,
-            };
-            Ok(DirEntryData::File(data))
+                reserved_0: bytes[12],
+                create_time_0: bytes[13],
+                create_time_1: u16_at(14),
+                create_date: u16_at(16),
+                access_date: u16_at(18),
+                first_cluster_hi: u16_at(20),
+                modify_time: u16_at(22),
+                modify_date: u16_at(24),
+                first_cluster_lo: u16_at(26),
+                size: u32::from_le_bytes([bytes[28], bytes[29], bytes[30], bytes[31]]),
+            })
         }
     }
 
@@ -834,6 +824,27 @@ impl<IO: ReadWriteSeek, TP, OCC> defmt::Format for DirEntry<'_, IO, TP, OCC> {
 mod tests {
     use super::*;
     use crate::fs::LossyOemCpConverter;
+
+    /// Each byte has its own value, so a field read from the wrong place shows up.
+    #[test]
+    fn records_read_as_they_are_written() {
+        let mut bytes: [u8; DIR_ENTRY_SIZE as usize] = core::array::from_fn(|i| 0x41 + i as u8);
+
+        bytes[11] = FileAttributes::ARCHIVE.bits();
+        let DirEntryData::File(file) = DirEntryData::from_bytes(&bytes) else {
+            panic!("not a file");
+        };
+        assert_eq!(file.name, bytes[..SFN_SIZE]);
+        assert_eq!(file.size, u32::from_le_bytes([0x5D, 0x5E, 0x5F, 0x60]));
+        assert_eq!(file.to_bytes(), bytes);
+
+        bytes[11] = FileAttributes::LFN.bits();
+        let DirEntryData::Lfn(lfn) = DirEntryData::from_bytes(&bytes) else {
+            panic!("not a part of a long name");
+        };
+        assert_eq!((lfn.order, lfn.checksum), (0x41, 0x4E));
+        assert_eq!(lfn.to_bytes(), bytes);
+    }
 
     #[test]
     fn short_name_with_ext() {

@@ -389,6 +389,7 @@ impl<'a, IO: ReadWriteSeek, TP: TimeProvider, OCC: OemCpConverter> Dir<'a, IO, T
         match r {
             // file does not exist - create it
             DirEntryOrShortName::ShortName(short_name) => {
+                validate_long_name(name)?;
                 let sfn_entry = parent.create_sfn_entry(short_name, FileAttributes::from_bits_truncate(0), None);
                 let entry = self.fs.after_change(parent.write_entry(name, sfn_entry).await)?;
                 Ok(entry.to_file())
@@ -452,7 +453,7 @@ impl<'a, IO: ReadWriteSeek, TP: TimeProvider, OCC: OemCpConverter> Dir<'a, IO, T
         // create special entries "." and ".."
         let dot_sfn = ShortNameGenerator::generate_dot();
         let sfn_entry = self.create_sfn_entry(dot_sfn, FileAttributes::DIRECTORY, Some(cluster));
-        dir.write_records(Self::encode_lfn_utf16(""), sfn_entry).await?;
+        dir.write_entry("", sfn_entry).await?;
         let dotdot_sfn = ShortNameGenerator::generate_dotdot();
         // Per the spec, a ".." entry that points at the root directory point to cluster 0, not the root's actual cluster number.
         //
@@ -465,7 +466,7 @@ impl<'a, IO: ReadWriteSeek, TP: TimeProvider, OCC: OemCpConverter> Dir<'a, IO, T
         //
         let parent_cluster = self.stream.first_cluster().filter(|&c| !self.fs.is_root_dir(c));
         let sfn_entry = self.create_sfn_entry(dotdot_sfn, FileAttributes::DIRECTORY, parent_cluster);
-        dir.write_records(Self::encode_lfn_utf16(""), sfn_entry).await?;
+        dir.write_entry("", sfn_entry).await?;
         // create entry in parent directory, last so a power loss never leaves a directory without "." and ".."
         // The flush after ".." also saved the FAT, so the cluster is not free on the disk when the entry points at it
         let sfn_entry = self.create_sfn_entry(short_name, FileAttributes::DIRECTORY, Some(cluster));
@@ -703,6 +704,7 @@ impl<'a, IO: ReadWriteSeek, TP: TimeProvider, OCC: OemCpConverter> Dir<'a, IO, T
         // it is there the rename can be repeated or undone.
         let renamed = async {
             if let Some(short_name) = short_name {
+                validate_long_name(dst_name)?;
                 dst_dir.write_entry(dst_name, e.data.renamed(short_name)).await?;
             }
             if let Some(ref dotdot_entry) = dotdot_entry {
@@ -838,24 +840,18 @@ impl<'a, IO: ReadWriteSeek, TP: TimeProvider, OCC: OemCpConverter> Dir<'a, IO, T
         stream.flush().await
     }
 
+    /// Writes an entry with a long name that is already checked, or without one if it is empty.
+    ///
+    /// The long name as UTF-16 takes 520 bytes, so it is made here and not passed in: each async function that it goes
+    /// through keeps copies of it in its future and on the stack.
     async fn write_entry(
         &self,
         name: &str,
         raw_entry: DirFileEntryData,
     ) -> Result<DirEntry<'a, IO, TP, OCC>, Error<IO::Error>> {
         trace!("Dir::write_entry {}", name);
-        // check if name doesn't contain unsupported characters
-        validate_long_name(name)?;
         // convert long name to UTF-16
-        self.write_records(Self::encode_lfn_utf16(name), raw_entry).await
-    }
-
-    /// Writes an entry with a long name that is already checked, or without one if it is empty.
-    async fn write_records(
-        &self,
-        lfn_utf16: LfnBuffer,
-        raw_entry: DirFileEntryData,
-    ) -> Result<DirEntry<'a, IO, TP, OCC>, Error<IO::Error>> {
+        let lfn_utf16 = Self::encode_lfn_utf16(name);
         // get short name checksum
         let lfn_chsum = lfn_checksum(raw_entry.name());
         // create LFN entries generator
