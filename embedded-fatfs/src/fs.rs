@@ -1306,3 +1306,185 @@ pub async fn format_volume<S: ReadWriteSeek>(
     trace!("format_volume end");
     Ok(())
 }
+
+#[cfg(test)]
+mod tests {
+    use std::cell::RefCell;
+    use std::ops::Range;
+    use std::rc::Rc;
+    use std::vec::Vec;
+
+    use embedded_io_async::{ErrorKind, ErrorType};
+
+    use super::*;
+    use crate::LossyOemCpConverter;
+
+    const CLUSTER: usize = 2048;
+
+    /// A volume in memory that outlives each `FileSystem` mounted on it, as a disk outlives a power
+    /// loss, and records where each write lands
+    #[derive(Clone)]
+    struct Disk {
+        bytes: Rc<RefCell<Vec<u8>>>,
+        writes: Rc<RefCell<Vec<u64>>>,
+        pos: u64,
+    }
+
+    impl ErrorType for Disk {
+        type Error = ErrorKind;
+    }
+
+    impl Read for Disk {
+        async fn read(&mut self, buf: &mut [u8]) -> Result<usize, ErrorKind> {
+            let bytes = self.bytes.borrow();
+            let start = (self.pos as usize).min(bytes.len());
+            let n = buf.len().min(bytes.len() - start);
+            buf[..n].copy_from_slice(&bytes[start..start + n]);
+            self.pos += n as u64;
+            Ok(n)
+        }
+    }
+
+    impl Write for Disk {
+        async fn write(&mut self, buf: &[u8]) -> Result<usize, ErrorKind> {
+            let start = self.pos as usize;
+            RefCell::borrow_mut(&self.bytes)
+                .get_mut(start..start + buf.len())
+                .ok_or(ErrorKind::WriteZero)?
+                .copy_from_slice(buf);
+            RefCell::borrow_mut(&self.writes).push(self.pos);
+            self.pos += buf.len() as u64;
+            Ok(buf.len())
+        }
+
+        async fn flush(&mut self) -> Result<(), ErrorKind> {
+            Ok(())
+        }
+    }
+
+    impl Seek for Disk {
+        async fn seek(&mut self, pos: SeekFrom) -> Result<u64, ErrorKind> {
+            let len = self.bytes.borrow().len() as i64;
+            let pos = match pos {
+                SeekFrom::Start(n) => n as i64,
+                SeekFrom::End(n) => len + n,
+                SeekFrom::Current(n) => self.pos as i64 + n,
+            };
+            self.pos = u64::try_from(pos).map_err(|_| ErrorKind::InvalidInput)?;
+            Ok(self.pos)
+        }
+    }
+
+    type TestFs = FileSystem<Disk, DefaultTimeProvider, LossyOemCpConverter>;
+
+    /// An empty FAT16 volume of 16 MiB
+    async fn formatted() -> Disk {
+        let mut disk = Disk {
+            bytes: Rc::new(RefCell::new(vec![0; 16 << 20])),
+            writes: Rc::default(),
+            pos: 0,
+        };
+        let options = FormatVolumeOptions::new()
+            .bytes_per_cluster(CLUSTER as u32)
+            .fat_type(FatType::Fat16);
+        format_volume(&mut disk, options).await.unwrap();
+
+        disk
+    }
+
+    /// Mounts the volume as a boot does, reading everything from the disk
+    async fn mount(disk: &Disk) -> TestFs {
+        let mut disk = disk.clone();
+        disk.pos = 0;
+
+        FileSystem::new(disk, FsOptions::new()).await.unwrap()
+    }
+
+    /// Free clusters, counted from the FAT on the disk
+    async fn free_clusters(disk: &Disk) -> u32 {
+        mount(disk).await.stats().await.unwrap().free_clusters()
+    }
+
+    /// Where the FATs are on the disk, and the root directory after them
+    fn regions(fs: &TestFs) -> (Range<u64>, Range<u64>) {
+        let bpb = &fs.bpb;
+        let fats_start = bpb.bytes_from_sectors(bpb.reserved_sectors());
+        let fats_end = bpb.bytes_from_sectors(bpb.reserved_sectors() + bpb.sectors_per_all_fats());
+
+        (fats_start..fats_end, fats_end..bpb.bytes_from_sectors(bpb.first_data_sector()))
+    }
+
+    /// A file of `clusters` clusters in the root directory, saved
+    async fn file_of(disk: &Disk, name: &str, clusters: usize) {
+        let fs = mount(disk).await;
+        let mut file = fs.root_dir().create_file(name).await.unwrap();
+        file.write_all(&vec![0xA5; clusters * CLUSTER]).await.unwrap();
+        file.flush().await.unwrap();
+    }
+
+    /// Whether every write to the root directory in `writes` comes before any to the FATs, and
+    /// there's at least one of each
+    fn directory_before_fat(fs: &TestFs, writes: &[u64]) -> bool {
+        let (fats, root) = regions(fs);
+        let first_fat = writes.iter().position(|at| fats.contains(at));
+        let last_dir = writes.iter().rposition(|at| root.contains(at));
+
+        matches!((last_dir, first_fat), (Some(dir), Some(fat)) if dir < fat)
+    }
+
+    #[tokio::test]
+    async fn removing_a_file_dropped_unflushed_frees_its_clusters() {
+        let disk = formatted().await;
+        let free = free_clusters(&disk).await;
+
+        {
+            let fs = mount(&disk).await;
+            let mut file = fs.root_dir().create_file("dump.bin").await.unwrap();
+            file.write_all(&[0xA5; 3 * CLUSTER]).await.unwrap();
+            // Dropped without a flush, then the power goes
+        }
+
+        mount(&disk).await.root_dir().remove("dump.bin").await.unwrap();
+
+        assert_eq!(free_clusters(&disk).await, free);
+    }
+
+    #[tokio::test]
+    async fn remove_marks_the_entry_deleted_before_freeing_its_clusters() {
+        let disk = formatted().await;
+        let free = free_clusters(&disk).await;
+        file_of(&disk, "a.bin", 2).await;
+
+        let fs = mount(&disk).await;
+        RefCell::borrow_mut(&disk.writes).clear();
+        fs.root_dir().remove("a.bin").await.unwrap();
+
+        assert!(directory_before_fat(&fs, &disk.writes.borrow()));
+        assert_eq!(free_clusters(&disk).await, free);
+    }
+
+    #[tokio::test]
+    async fn truncate_saves_the_entry_before_freeing_clusters() {
+        let disk = formatted().await;
+        let free = free_clusters(&disk).await;
+        file_of(&disk, "a.bin", 3).await;
+
+        let fs = mount(&disk).await;
+        let mut file = fs.root_dir().open_file("a.bin").await.unwrap();
+        file.seek(SeekFrom::Start(CLUSTER as u64 + 1)).await.unwrap();
+        RefCell::borrow_mut(&disk.writes).clear();
+        file.truncate().await.unwrap();
+        assert!(directory_before_fat(&fs, &disk.writes.borrow()));
+
+        file.seek(SeekFrom::Start(0)).await.unwrap();
+        RefCell::borrow_mut(&disk.writes).clear();
+        file.truncate().await.unwrap();
+        assert!(directory_before_fat(&fs, &disk.writes.borrow()));
+        drop(file);
+
+        let fs = mount(&disk).await;
+        let entry = fs.root_dir().open_meta("a.bin").await.unwrap();
+        assert_eq!((entry.first_cluster(), entry.len()), (None, 0));
+        assert_eq!(free_clusters(&disk).await, free);
+    }
+}

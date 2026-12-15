@@ -512,6 +512,7 @@ impl<'a, IO: ReadWriteSeek, TP: TimeProvider, OCC: OemCpConverter> Dir<'a, IO, T
         // free data
         if let Some(n) = e.first_cluster() {
             self.fs.free_cluster_chain(n).await?;
+            stream.flush().await?;
         }
         Ok(())
     }

@@ -124,6 +124,9 @@ impl<'a, IO: ReadWriteSeek, TP, OCC> File<'a, IO, TP, OCC> {
             // Note: we cannot handle this case because there is no size field
             panic!("Trying to truncate a file without an entry");
         }
+        // The entry is saved before any cluster is freed, so a failure in between leaves the
+        // clusters lost, never free while the entry on disk still points at them
+        self.flush().await?;
         if let Some(current_cluster) = self.context.current_cluster {
             // current cluster is none only if offset is 0
             debug_assert!(self.context.offset > 0);
@@ -469,6 +472,10 @@ impl<IO: ReadWriteSeek, TP: TimeProvider, OCC> Write for File<'_, IO, TP, OCC> {
                 trace!("allocated cluster {}", new_cluster);
                 if self.context.first_cluster.is_none() {
                     self.set_first_cluster(new_cluster);
+                    // Saved at once, so the entry owns the chain from here on: a file dropped
+                    // before it's flushed, or cut short by a power loss, frees all of it when it's
+                    // removed, rather than leaving the clusters allocated to no file
+                    self.flush().await?;
                 }
                 new_cluster
             }
