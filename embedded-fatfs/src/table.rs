@@ -128,10 +128,10 @@ where
     }
 }
 
+/// Marks a free cluster as the end of a chain. No chain points at it until `link_cluster`.
 pub(crate) async fn alloc_cluster<S, E>(
     fat: &mut S,
     fat_type: FatType,
-    prev_cluster: Option<u32>,
     hint: Option<u32>,
     total_clusters: u32,
 ) -> Result<u32, Error<E>>
@@ -153,11 +153,23 @@ where
         Err(e) => return Err(e),
     };
     write_fat(fat, fat_type, new_cluster, FatValue::EndOfChain).await?;
-    if let Some(n) = prev_cluster {
-        write_fat(fat, fat_type, n, FatValue::Data(new_cluster)).await?;
-    }
     trace!("allocated cluster {}", new_cluster);
     Ok(new_cluster)
+}
+
+/// Makes `next_cluster` follow `cluster` in its chain.
+pub(crate) async fn link_cluster<S, E>(
+    fat: &mut S,
+    fat_type: FatType,
+    cluster: u32,
+    next_cluster: u32,
+) -> Result<(), Error<E>>
+where
+    S: Read + Write + Seek,
+    E: IoError,
+    Error<E>: From<S::Error> + From<ReadExactError<S::Error>>,
+{
+    write_fat(fat, fat_type, cluster, FatValue::Data(next_cluster)).await
 }
 
 pub(crate) async fn read_fat_flags<S, E>(fat: &mut S, fat_type: FatType) -> Result<FsStatusFlags, Error<E>>
@@ -697,17 +709,15 @@ mod tests {
 
         // test allocation
         assert_eq!(
-            alloc_cluster(&mut cur, fat_type, None, Some(0x13), 0x1E).await.ok(),
+            alloc_cluster(&mut cur, fat_type, Some(0x13), 0x1E).await.ok(),
             Some(0x1B)
         );
         assert_eq!(
             read_fat(&mut cur, fat_type, 0x1B).await.ok(),
             Some(FatValue::EndOfChain)
         );
-        assert_eq!(
-            alloc_cluster(&mut cur, fat_type, Some(0x1B), None, 0x1E).await.ok(),
-            Some(0x12)
-        );
+        assert_eq!(alloc_cluster(&mut cur, fat_type, None, 0x1E).await.ok(), Some(0x12));
+        assert!(link_cluster(&mut cur, fat_type, 0x1B, 0x12).await.is_ok());
         assert_eq!(
             read_fat(&mut cur, fat_type, 0x1B).await.ok(),
             Some(FatValue::Data(0x12))

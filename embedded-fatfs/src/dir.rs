@@ -410,13 +410,10 @@ impl<'a, IO: ReadWriteSeek, TP: TimeProvider, OCC: OemCpConverter> Dir<'a, IO, T
             DirEntryOrShortName::ShortName(short_name) => {
                 // alloc cluster for directory data
                 let cluster = self.fs.alloc_cluster(None, true).await?;
-                // create entry in parent directory
-                let sfn_entry = e.create_sfn_entry(short_name, FileAttributes::DIRECTORY, Some(cluster));
-                let entry = e.write_entry(name, sfn_entry).await?;
-                let dir = entry.to_dir();
+                let dir = Dir::new(DirRawStream::File(File::new(Some(cluster), None, self.fs)), self.fs);
                 // create special entries "." and ".."
                 let dot_sfn = ShortNameGenerator::generate_dot();
-                let sfn_entry = e.create_sfn_entry(dot_sfn, FileAttributes::DIRECTORY, entry.first_cluster());
+                let sfn_entry = e.create_sfn_entry(dot_sfn, FileAttributes::DIRECTORY, Some(cluster));
                 dir.write_entry(".", sfn_entry).await?;
                 let dotdot_sfn = ShortNameGenerator::generate_dotdot();
                 // Per the spec, a ".." entry that points at the root directory point to cluster 0, not the root's actual cluster number.
@@ -431,7 +428,10 @@ impl<'a, IO: ReadWriteSeek, TP: TimeProvider, OCC: OemCpConverter> Dir<'a, IO, T
                 let parent_cluster = e.stream.first_cluster().filter(|&c| !self.fs.is_root_dir(c));
                 let sfn_entry = e.create_sfn_entry(dotdot_sfn, FileAttributes::DIRECTORY, parent_cluster);
                 dir.write_entry("..", sfn_entry).await?;
-                Ok(dir)
+                // create entry in parent directory, last so a power loss never leaves a directory without "." and ".."
+                let sfn_entry = e.create_sfn_entry(short_name, FileAttributes::DIRECTORY, Some(cluster));
+                let entry = e.write_entry(name, sfn_entry).await?;
+                Ok(entry.to_dir())
             }
             // directory already exists - return it
             DirEntryOrShortName::DirEntry(e) => Ok(e.to_dir()),

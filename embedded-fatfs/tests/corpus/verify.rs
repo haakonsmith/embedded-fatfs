@@ -46,6 +46,8 @@ pub enum Problem {
     LostCluster { cluster: u32 },
     /// `.` or `..` points somewhere other than this directory or its parent.
     WrongDotEntry { path: String, found: u32, expected: u32 },
+    /// A directory other than the root does not start with `.` and `..`.
+    MissingDotEntry { path: String },
     /// A long-name run is not followed by the short name it belongs to.
     OrphanLfn { path: String, offset: u64 },
     /// A long-name entry's checksum does not match the short name behind it.
@@ -77,6 +79,15 @@ impl fmt::Display for Problem {
 /// parses the fsck result, and ensures that fsck agrees the volume is valid, catching any issues we may have missed (or
 /// bugs (either here, or in the corpus image creation code).
 pub fn check(img: &Fat32Image) -> Vec<Problem> {
+    let mut problems = check_structure(img);
+    problems.extend(fsck_fat(img));
+    problems
+}
+
+/// The part of [`check`] that does not run `fsck.fat`.
+///
+/// For images that are expected to have problems, which `fsck.fat` reports as text that cannot be told apart.
+pub fn check_structure(img: &Fat32Image) -> Vec<Problem> {
     let mut problems = Vec::new();
     let geom = *img.geom();
 
@@ -141,8 +152,6 @@ pub fn check(img: &Fat32Image) -> Vec<Problem> {
     if found != super::image::fsinfo::UNKNOWN && found != expected {
         problems.push(Problem::FsInfoFreeCount { found, expected });
     }
-
-    problems.extend(fsck_fat(img));
 
     problems
 }
@@ -315,8 +324,19 @@ impl Walker<'_> {
     fn visit_dir(&mut self, path: &str, cluster: u32, parent: u32) {
         let geom = *self.img.geom();
         let mut pending_lfn: Vec<u64> = Vec::new();
+        let slots = self.img.dir_slots(cluster);
 
-        for slot in self.img.dir_slots(cluster) {
+        if cluster != geom.root_cluster {
+            let starts_with_dots = slots
+                .iter()
+                .zip([b".          ", b"..         "])
+                .all(|(&slot, name)| self.img.entry(slot)[..11] == name[..]);
+            if !starts_with_dots {
+                self.problems.push(Problem::MissingDotEntry { path: path.to_string() });
+            }
+        }
+
+        for slot in slots {
             let entry = self.img.entry(slot);
             if entry[0] == 0 {
                 break;

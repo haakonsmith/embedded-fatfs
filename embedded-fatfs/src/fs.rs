@@ -18,7 +18,7 @@ use crate::error::Error;
 use crate::file::File;
 use crate::io::{self, IoBase, Read, ReadLeExt, Seek, SeekFrom, Write, WriteLeExt};
 use crate::table::{
-    alloc_cluster, count_free_clusters, format_fat, read_fat_flags, ClusterIterator, RESERVED_FAT_ENTRIES,
+    alloc_cluster, count_free_clusters, format_fat, link_cluster, read_fat_flags, ClusterIterator, RESERVED_FAT_ENTRIES,
 };
 use crate::time::{DefaultTimeProvider, TimeProvider};
 
@@ -546,17 +546,24 @@ impl<IO: ReadWriteSeek, TP, OCC> FileSystem<IO, TP, OCC> {
         let hint = self.fs_info.borrow().next_free_cluster;
         let cluster = {
             let mut fat = self.fat_slice();
-            alloc_cluster(&mut fat, self.fat_type, prev_cluster, hint, self.total_clusters).await?
+            alloc_cluster(&mut fat, self.fat_type, hint, self.total_clusters).await?
         };
+        {
+            let mut fs_info = self.fs_info.borrow_mut();
+            fs_info.set_next_free_cluster(cluster + 1);
+            fs_info.map_free_clusters(|n| n - 1);
+        }
         if zero {
             let offset = self.offset_from_cluster(cluster)?;
             let mut disk = self.disk.borrow_mut();
             disk.seek(SeekFrom::Start(offset)).await?;
             write_zeros(&mut *disk, u64::from(self.cluster_size())).await?;
         }
-        let mut fs_info = self.fs_info.borrow_mut();
-        fs_info.set_next_free_cluster(cluster + 1);
-        fs_info.map_free_clusters(|n| n - 1);
+        // Linked last, so a failure or a power loss before this only leaves the cluster lost. If it was part of a
+        // directory before it was zeroed, its stale data would be read as entries.
+        if let Some(prev_cluster) = prev_cluster {
+            link_cluster(&mut self.fat_slice(), self.fat_type, prev_cluster, cluster).await?;
+        }
         Ok(cluster)
     }
 
@@ -777,11 +784,14 @@ impl<IO: ReadWriteSeek, TP, OCC> Read for FsIoAdapter<'_, IO, TP, OCC> {
 
 impl<IO: ReadWriteSeek, TP, OCC> Write for FsIoAdapter<'_, IO, TP, OCC> {
     async fn write(&mut self, buf: &[u8]) -> Result<usize, Self::Error> {
-        let size = self.fs.disk.borrow_mut().write(buf).await?;
-        if size > 0 {
+        if !self.fs.current_status_flags.get().dirty {
+            // Marked before the volume changes, so a power loss never leaves it changed but marked clean. That moves
+            // the disk, so move it back.
+            let pos = self.fs.disk.borrow_mut().seek(SeekFrom::Current(0)).await?;
             self.fs.set_dirty_flag(true).await?;
+            self.fs.disk.borrow_mut().seek(SeekFrom::Start(pos)).await?;
         }
-        Ok(size)
+        self.fs.disk.borrow_mut().write(buf).await
     }
 
     async fn flush(&mut self) -> Result<(), Self::Error> {
@@ -1283,7 +1293,7 @@ pub async fn format_volume<S: ReadWriteSeek>(
     if fat_type == FatType::Fat32 {
         let root_dir_first_cluster = {
             let mut fat_slice = fat_slice::<S, &mut S>(storage, bpb);
-            alloc_cluster(&mut fat_slice, fat_type, None, None, 1).await?
+            alloc_cluster(&mut fat_slice, fat_type, None, 1).await?
         };
         assert!(root_dir_first_cluster == bpb.root_dir_first_cluster);
         let first_data_sector = reserved_sectors + sectors_per_all_fats + root_dir_sectors;
@@ -1441,7 +1451,9 @@ mod tests {
             let fs = mount(&disk).await;
             let mut file = fs.root_dir().create_file("dump.bin").await.unwrap();
             file.write_all(&[0xA5; 3 * CLUSTER]).await.unwrap();
-            // Dropped without a flush, then the power goes
+            // Never flushed, then the power goes. Forgotten rather than dropped, as dropping it panics
+            // with the `dirty-file-panic` feature
+            core::mem::forget(file);
         }
 
         mount(&disk).await.root_dir().remove("dump.bin").await.unwrap();

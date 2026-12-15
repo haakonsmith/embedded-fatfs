@@ -546,6 +546,7 @@ impl DirEntryEditor {
     }
 
     async fn write<IO: ReadWriteSeek, TP, OCC>(&self, fs: &FileSystem<IO, TP, OCC>) -> Result<(), IO::Error> {
+        fs.set_dirty_flag(true).await?;
         let mut disk = fs.disk.borrow_mut();
         disk.seek(io::SeekFrom::Start(self.pos)).await?;
         self.data.serialize(&mut *disk).await
