@@ -67,9 +67,12 @@ fn fat32_entry(data: &[u8], fat_start: usize, cluster: u32) -> u32 {
 
 type Fs = FileSystem<Storage, embedded_fatfs::DefaultTimeProvider, embedded_fatfs::LossyOemCpConverter>;
 
-/// A volume holding `LOG.TXT` with a three-cluster chain. A fresh volume puts the root directory
-/// in cluster 2 and the file in 3 -> 4 -> 5. Freeing reads each entry before clearing it, so a
-/// read failing at the entry of cluster 4 breaks the chain after cluster 3.
+/// The first cluster with its entry in the second block of the FAT
+const NEXT_BLOCK: u32 = 512 / 4;
+
+/// A volume holding `LOG.TXT` with a chain that goes on in the second block of the FAT. A fresh volume
+/// puts the root directory in cluster 2 and the file in 3 -> 4 -> ... -> 130. The FAT is read a block at
+/// a time, so a read failing at the entry of cluster 128 breaks the chain after cluster 127.
 struct Volume {
     fs: Fs,
     data: Arc<Mutex<Vec<u8>>>,
@@ -94,7 +97,7 @@ impl Volume {
         assert_eq!(fs.fat_type(), FatType::Fat32);
 
         let mut file = fs.root_dir().create_file("LOG.TXT").await.unwrap();
-        file.write_all(&vec![0x5A; 3 * fs.cluster_size() as usize])
+        file.write_all(&vec![0x5A; NEXT_BLOCK as usize * fs.cluster_size() as usize])
             .await
             .unwrap();
         file.flush().await.unwrap();
@@ -113,7 +116,8 @@ impl Volume {
             fat_start,
         };
         assert_eq!(volume.entry(3), 4);
-        assert_eq!(volume.entry(4), 5);
+        assert_eq!(volume.entry(NEXT_BLOCK - 1), NEXT_BLOCK);
+        assert_eq!(volume.entry(NEXT_BLOCK), NEXT_BLOCK + 1);
         volume
     }
 
@@ -131,7 +135,7 @@ async fn remove_with_failing_chain_read_deletes_the_entry_first() {
     let volume = Volume::new().await;
     let root = volume.fs.root_dir();
 
-    volume.fail_reads_of_entry(Some(4));
+    volume.fail_reads_of_entry(Some(NEXT_BLOCK));
     assert!(root.remove("LOG.TXT").await.is_err());
     volume.fail_reads_of_entry(None);
 
@@ -140,7 +144,11 @@ async fn remove_with_failing_chain_read_deletes_the_entry_first() {
         Err(embedded_fatfs::Error::NotFound)
     ));
     assert_eq!(volume.entry(3), 0);
-    assert_eq!(volume.entry(4), 5, "the rest of the chain is leaked, not freed");
+    assert_eq!(
+        volume.entry(NEXT_BLOCK),
+        NEXT_BLOCK + 1,
+        "the rest of the chain is leaked, not freed"
+    );
 }
 
 #[tokio::test]
@@ -149,7 +157,7 @@ async fn truncate_with_failing_chain_read_forgets_the_chain() {
     let root = volume.fs.root_dir();
     let mut file = root.open_file("LOG.TXT").await.unwrap();
 
-    volume.fail_reads_of_entry(Some(4));
+    volume.fail_reads_of_entry(Some(NEXT_BLOCK));
     assert!(file.truncate().await.is_err());
     volume.fail_reads_of_entry(None);
     assert_eq!(volume.entry(3), 0);

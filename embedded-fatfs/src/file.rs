@@ -132,7 +132,7 @@ impl<'a, IO: ReadWriteSeek, TP, OCC> File<'a, IO, TP, OCC> {
         if let Some(current_cluster) = self.context.current_cluster {
             // current cluster is none only if offset is 0
             debug_assert!(self.context.offset > 0);
-            self.fs.truncate_cluster_chain(current_cluster).await
+            self.fs.truncate_cluster_chain(current_cluster).await?;
         } else {
             debug_assert!(self.context.offset == 0);
             // Forget the chain before freeing it: if freeing fails part way, later writes must
@@ -140,8 +140,9 @@ impl<'a, IO: ReadWriteSeek, TP, OCC> File<'a, IO, TP, OCC> {
             if let Some(n) = self.context.first_cluster.take() {
                 self.fs.free_cluster_chain(n).await?;
             }
-            Ok(())
         }
+        self.fs.flush_fat().await?;
+        Ok(())
     }
 
     /// Get the extents of a file on disk.
@@ -320,7 +321,7 @@ impl<'a, IO: ReadWriteSeek, TP, OCC> File<'a, IO, TP, OCC> {
     async fn flush(&mut self) -> Result<(), Error<IO::Error>> {
         let result = async {
             self.flush_dir_entry().await?;
-            self.fs.disk.borrow_mut().flush().await?;
+            self.fs.flush_disk().await?;
             Ok(())
         }
         .await;

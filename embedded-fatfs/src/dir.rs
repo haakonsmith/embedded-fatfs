@@ -467,6 +467,7 @@ impl<'a, IO: ReadWriteSeek, TP: TimeProvider, OCC: OemCpConverter> Dir<'a, IO, T
         let sfn_entry = self.create_sfn_entry(dotdot_sfn, FileAttributes::DIRECTORY, parent_cluster);
         dir.write_records(Self::encode_lfn_utf16(""), sfn_entry).await?;
         // create entry in parent directory, last so a power loss never leaves a directory without "." and ".."
+        // The flush after ".." also saved the FAT, so the cluster is not free on the disk when the entry points at it
         let sfn_entry = self.create_sfn_entry(short_name, FileAttributes::DIRECTORY, Some(cluster));
         match self.write_entry(name, sfn_entry).await {
             Ok(entry) => Ok(entry.to_dir()),
@@ -547,7 +548,7 @@ impl<'a, IO: ReadWriteSeek, TP: TimeProvider, OCC: OemCpConverter> Dir<'a, IO, T
         // free data
         if let Some(n) = e.first_cluster() {
             self.fs.free_cluster_chain(n).await?;
-            self.fs.disk.borrow_mut().flush().await?;
+            self.fs.flush_disk().await?;
         }
         Ok(())
     }
@@ -726,7 +727,7 @@ impl<'a, IO: ReadWriteSeek, TP: TimeProvider, OCC: OemCpConverter> Dir<'a, IO, T
                         Err(Error::NotFound) => {}
                         Err(err) => return Err(err),
                     }
-                    self.fs.disk.borrow_mut().flush().await?;
+                    self.fs.flush_disk().await?;
                     return Err(err);
                 }
                 // The old entry is gone, so the rename is done. What can be left is its long name.
@@ -736,7 +737,7 @@ impl<'a, IO: ReadWriteSeek, TP: TimeProvider, OCC: OemCpConverter> Dir<'a, IO, T
         }
 
         // rename requires a flush (no async drop :()
-        self.fs.disk.borrow_mut().flush().await?;
+        self.fs.flush_disk().await?;
         Ok(())
     }
 

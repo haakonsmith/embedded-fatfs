@@ -1,9 +1,10 @@
 use core::borrow::BorrowMut;
-use core::cell::{Cell, RefCell};
+use core::cell::{Cell, RefCell, RefMut};
 use core::char;
 use core::cmp;
 use core::fmt::Debug;
 use core::marker::PhantomData;
+use core::ops::Range;
 use core::u32;
 
 #[cfg(feature = "alloc")]
@@ -343,6 +344,7 @@ pub struct FileSystem<IO: Read + Write + Seek, TP, OCC> {
     root_dir_sectors: u32,
     total_clusters: u32,
     fs_info: RefCell<FsInfoSector>,
+    fat_block: RefCell<FatBlock>,
     /// The flags on the disk, or `None` after an error while they were written
     current_status_flags: Cell<Option<FsStatusFlags>>,
     /// Whether an error can have left something for a disk check to repair
@@ -437,6 +439,7 @@ impl<IO: ReadWriteSeek, TP, OCC> FileSystem<IO, TP, OCC> {
             root_dir_sectors,
             total_clusters,
             fs_info: RefCell::new(fs_info),
+            fat_block: RefCell::new(FatBlock::default()),
             current_status_flags: Cell::new(Some(status_flags)),
             needs_check: Cell::new(false),
         })
@@ -521,9 +524,55 @@ impl<IO: ReadWriteSeek, TP, OCC> FileSystem<IO, TP, OCC> {
         self.bpb.clusters_from_bytes(bytes)
     }
 
-    fn fat_slice(&self) -> impl ReadWriteSeek<Error = Error<IO::Error>> + '_ {
-        let io = FsIoAdapter { fs: self };
-        fat_slice(io, &self.bpb)
+    fn fat_slice(&self) -> FatSlice<'_, IO, TP, OCC> {
+        FatSlice { fs: self, offset: 0 }
+    }
+
+    /// Returns the block that holds this byte of the FAT, after reading it if it is not there yet.
+    async fn fat_block(&self, offset: u64) -> Result<RefMut<'_, FatBlock>, Error<IO::Error>> {
+        let start = offset - offset % FAT_BLOCK_SIZE as u64;
+        if self.fat_block.borrow().start != Some(start) {
+            self.flush_fat().await?;
+            let mut block = self.fat_block.borrow_mut();
+            // It holds a part of both until the read is done, which an error or a dropped future can prevent
+            block.start = None;
+            let (first_sector, _) = fat_location(&self.bpb);
+            let mut disk = self.disk.borrow_mut();
+            disk.seek(SeekFrom::Start(self.bpb.bytes_from_sectors(first_sector) + start))
+                .await?;
+            disk.read_exact(&mut block.data.0).await?;
+            block.start = Some(start);
+        }
+        Ok(self.fat_block.borrow_mut())
+    }
+
+    /// Writes the changes to the FAT that are only in memory.
+    ///
+    /// This must be done before a directory entry that points at a new cluster is written, as the cluster can still be
+    /// free in the FAT on the disk. Data can go to such a cluster first: nothing points at it yet.
+    pub(crate) async fn flush_fat(&self) -> Result<(), IO::Error> {
+        let mut block = self.fat_block.borrow_mut();
+        let Some(start) = block.start.filter(|_| block.dirty) else {
+            return Ok(());
+        };
+        let (first_sector, mirrors) = fat_location(&self.bpb);
+        let mut disk = self.disk.borrow_mut();
+        for i in 0..u32::from(mirrors) {
+            let fat = self
+                .bpb
+                .bytes_from_sectors(first_sector + i * self.bpb.sectors_per_fat());
+            disk.seek(SeekFrom::Start(fat + start)).await?;
+            disk.write_all(&block.data.0).await?;
+        }
+        // After an error it stays dirty, so the next time writes every copy again
+        block.dirty = false;
+        Ok(())
+    }
+
+    /// Writes everything that is only in memory, except for FSInfo and the dirty flag, which only `flush` writes.
+    pub(crate) async fn flush_disk(&self) -> Result<(), IO::Error> {
+        self.flush_fat().await?;
+        self.disk.borrow_mut().flush().await
     }
 
     pub(crate) fn cluster_iter(
@@ -662,6 +711,7 @@ impl<IO: ReadWriteSeek, TP, OCC> FileSystem<IO, TP, OCC> {
     ///
     /// `Error::Io` will be returned if the underlying storage object returned an I/O error.
     pub async fn flush(&self) -> Result<(), Error<IO::Error>> {
+        self.flush_fat().await?;
         self.flush_fs_info().await?;
         // Everything must be on the disk before the flag is cleared, and also if it is not
         self.disk.borrow_mut().flush().await?;
@@ -844,7 +894,7 @@ impl<IO: ReadWriteSeek, TP, OCC> Write for FsIoAdapter<'_, IO, TP, OCC> {
     }
 
     async fn flush(&mut self) -> Result<(), Self::Error> {
-        self.fs.disk.borrow_mut().flush().await
+        self.fs.flush_disk().await
     }
 }
 
@@ -861,20 +911,123 @@ impl<IO: ReadWriteSeek, TP, OCC> Clone for FsIoAdapter<'_, IO, TP, OCC> {
     }
 }
 
+const FAT_BLOCK_SIZE: usize = 512;
+
+/// The block of the FAT that was used last.
+///
+/// Changes stay here until another block is needed or something else must be written after them. A file that grows then
+/// writes each copy of the FAT once for all of the clusters in a block, 128 on FAT32, and not twice for each cluster.
+#[derive(Default)]
+struct FatBlock {
+    data: FatBlockData,
+    /// Where it is in the FAT, in bytes, or `None` if `data` is not a block
+    start: Option<u64>,
+    dirty: bool,
+}
+
+/// Aligned for DMA, like the zeros that `write_zeros` writes
+#[repr(align(4))]
+struct FatBlockData([u8; FAT_BLOCK_SIZE]);
+
+impl Default for FatBlockData {
+    fn default() -> Self {
+        Self([0; FAT_BLOCK_SIZE])
+    }
+}
+
+/// The FAT of a mounted volume, by way of its [`FatBlock`]. A write changes every copy.
+struct FatSlice<'a, IO: ReadWriteSeek, TP, OCC> {
+    fs: &'a FileSystem<IO, TP, OCC>,
+    offset: u64,
+}
+
+impl<IO: ReadWriteSeek, TP, OCC> FatSlice<'_, IO, TP, OCC> {
+    fn size(&self) -> u64 {
+        self.fs.bpb.bytes_from_sectors(self.fs.bpb.sectors_per_fat())
+    }
+
+    /// How many of `len` bytes from here are in the same block, and where they are in it
+    fn range_in_block(&self, len: usize) -> Range<usize> {
+        let start = (self.offset % FAT_BLOCK_SIZE as u64) as usize;
+        let left = cmp::min(self.size() - self.offset, len as u64) as usize;
+        start..cmp::min(start + left, FAT_BLOCK_SIZE)
+    }
+}
+
+impl<IO: ReadWriteSeek, TP, OCC> IoBase for FatSlice<'_, IO, TP, OCC> {
+    type Error = Error<IO::Error>;
+}
+
+impl<IO: ReadWriteSeek, TP, OCC> Read for FatSlice<'_, IO, TP, OCC> {
+    async fn read(&mut self, buf: &mut [u8]) -> Result<usize, Self::Error> {
+        let range = self.range_in_block(buf.len());
+        if range.is_empty() {
+            return Ok(0);
+        }
+        let len = range.len();
+        let block = self.fs.fat_block(self.offset).await?;
+        buf[..len].copy_from_slice(&block.data.0[range]);
+        self.offset += len as u64;
+        Ok(len)
+    }
+}
+
+impl<IO: ReadWriteSeek, TP, OCC> Write for FatSlice<'_, IO, TP, OCC> {
+    async fn write(&mut self, buf: &[u8]) -> Result<usize, Self::Error> {
+        // Marked before anything can write the block
+        self.fs.set_dirty_flag(true).await?;
+        let start = self.offset;
+        let mut written = 0;
+        while written < buf.len() {
+            let range = self.range_in_block(buf.len() - written);
+            if range.is_empty() {
+                // Not `Ok(0)`, which makes `write_all` panic
+                return Err(Error::NotEnoughSpace);
+            }
+            let len = range.len();
+            let mut block = self.fs.fat_block(self.offset).await?;
+            block.data.0[range].copy_from_slice(&buf[written..written + len]);
+            block.dirty = true;
+            self.offset += len as u64;
+            written += len;
+        }
+        if start % FAT_BLOCK_SIZE as u64 + written as u64 > FAT_BLOCK_SIZE as u64 {
+            // An entry of a FAT12 can begin in one block and end in the next. The first is on the disk by now, and a
+            // power loss must not find it there for long without the other half.
+            self.fs.flush_fat().await?;
+        }
+        Ok(written)
+    }
+
+    async fn flush(&mut self) -> Result<(), Self::Error> {
+        Ok(self.fs.flush_disk().await?)
+    }
+}
+
+impl<IO: ReadWriteSeek, TP, OCC> Seek for FatSlice<'_, IO, TP, OCC> {
+    async fn seek(&mut self, pos: SeekFrom) -> Result<u64, Self::Error> {
+        self.offset = seek_in_slice(self.offset, self.size(), pos)?;
+        Ok(self.offset)
+    }
+}
+
+/// The first sector of the FAT in use, and how many copies of it there are from there on
+fn fat_location(bpb: &BiosParameterBlock) -> (u32, u8) {
+    if bpb.mirroring_enabled() {
+        (bpb.reserved_sectors(), bpb.fats)
+    } else {
+        let active_fat = u32::from(bpb.active_fat());
+        (bpb.reserved_sectors() + active_fat * bpb.sectors_per_fat(), 1)
+    }
+}
+
+/// The FAT of a volume that is being formatted, so without a [`FileSystem`]
 fn fat_slice<S: ReadWriteSeek, B: BorrowMut<S>>(
     io: B,
     bpb: &BiosParameterBlock,
 ) -> impl ReadWriteSeek<Error = Error<S::Error>> {
-    let sectors_per_fat = bpb.sectors_per_fat();
-    let mirroring_enabled = bpb.mirroring_enabled();
-    let (fat_first_sector, mirrors) = if mirroring_enabled {
-        (bpb.reserved_sectors(), bpb.fats)
-    } else {
-        let active_fat = u32::from(bpb.active_fat());
-        let fat_first_sector = (bpb.reserved_sectors()) + active_fat * sectors_per_fat;
-        (fat_first_sector, 1)
-    };
-    DiskSlice::from_sectors(fat_first_sector, sectors_per_fat, mirrors, bpb, io)
+    let (first_sector, mirrors) = fat_location(bpb);
+    DiskSlice::from_sectors(first_sector, bpb.sectors_per_fat(), mirrors, bpb, io)
 }
 
 pub(crate) struct DiskSlice<B, S = B> {
@@ -971,29 +1124,34 @@ impl<B: BorrowMut<S>, S: Write + Seek> Write for DiskSlice<B, S> {
 
 impl<B, S: IoBase> Seek for DiskSlice<B, S> {
     async fn seek(&mut self, pos: SeekFrom) -> Result<u64, Self::Error> {
-        let new_offset_opt: Option<u64> = match pos {
-            SeekFrom::Current(x) => i64::try_from(self.offset)
-                .ok()
-                .and_then(|n| n.checked_add(x))
-                .and_then(|n| u64::try_from(n).ok()),
-            SeekFrom::Start(x) => Some(x),
-            SeekFrom::End(o) => i64::try_from(self.size)
-                .ok()
-                .and_then(|size| size.checked_add(o))
-                .and_then(|n| u64::try_from(n).ok()),
-        };
-        if let Some(new_offset) = new_offset_opt {
-            if new_offset > self.size {
-                error!("Seek beyond the end of the file");
-                Err(Error::InvalidInput)
-            } else {
-                self.offset = new_offset;
-                Ok(self.offset)
-            }
-        } else {
-            error!("Invalid seek offset");
+        self.offset = seek_in_slice(self.offset, self.size, pos)?;
+        Ok(self.offset)
+    }
+}
+
+/// Returns the new offset in a slice of `size` bytes.
+fn seek_in_slice<E>(offset: u64, size: u64, pos: SeekFrom) -> Result<u64, Error<E>> {
+    let new_offset_opt: Option<u64> = match pos {
+        SeekFrom::Current(x) => i64::try_from(offset)
+            .ok()
+            .and_then(|n| n.checked_add(x))
+            .and_then(|n| u64::try_from(n).ok()),
+        SeekFrom::Start(x) => Some(x),
+        SeekFrom::End(o) => i64::try_from(size)
+            .ok()
+            .and_then(|size| size.checked_add(o))
+            .and_then(|n| u64::try_from(n).ok()),
+    };
+    if let Some(new_offset) = new_offset_opt {
+        if new_offset > size {
+            error!("Seek beyond the end of the file");
             Err(Error::InvalidInput)
+        } else {
+            Ok(new_offset)
         }
+    } else {
+        error!("Invalid seek offset");
+        Err(Error::InvalidInput)
     }
 }
 
@@ -1446,14 +1604,18 @@ mod tests {
 
     /// An empty FAT16 volume of 16 MiB
     async fn formatted() -> Disk {
+        formatted_as(FatType::Fat16, 16 << 20).await
+    }
+
+    async fn formatted_as(fat_type: FatType, len: usize) -> Disk {
         let mut disk = Disk {
-            bytes: Rc::new(RefCell::new(vec![0; 16 << 20])),
+            bytes: Rc::new(RefCell::new(vec![0; len])),
             writes: Rc::default(),
             pos: 0,
         };
         let options = FormatVolumeOptions::new()
             .bytes_per_cluster(CLUSTER as u32)
-            .fat_type(FatType::Fat16);
+            .fat_type(fat_type);
         format_volume(&mut disk, options).await.unwrap();
 
         disk
@@ -1497,6 +1659,73 @@ mod tests {
         let last_dir = writes.iter().rposition(|at| root.contains(at));
 
         matches!((last_dir, first_fat), (Some(dir), Some(fat)) if dir < fat)
+    }
+
+    #[tokio::test]
+    async fn a_long_write_changes_the_fat_a_few_times() {
+        let disk = formatted().await;
+        let fs = mount(&disk).await;
+        let mut file = fs.root_dir().create_file("a.bin").await.unwrap();
+        RefCell::borrow_mut(&disk.writes).clear();
+        file.write_all(&[0xA5; 100 * CLUSTER]).await.unwrap();
+        file.flush().await.unwrap();
+
+        let (fats, _) = regions(&fs);
+        let fat_writes = disk.writes.borrow().iter().filter(|at| fats.contains(at)).count();
+        // Both copies, for the first cluster, which the entry needs, and then for all of the others
+        assert_eq!(fat_writes, 4);
+    }
+
+    #[tokio::test]
+    async fn create_dir_allocates_the_cluster_before_the_entry_points_at_it() {
+        let disk = formatted().await;
+        let fs = mount(&disk).await;
+        RefCell::borrow_mut(&disk.writes).clear();
+        fs.root_dir().create_dir("dir").await.unwrap();
+
+        let (fats, root) = regions(&fs);
+        let writes = disk.writes.borrow();
+        let last_fat = writes.iter().rposition(|at| fats.contains(at)).expect("a new cluster");
+        let first_dir = writes.iter().position(|at| root.contains(at)).expect("a new entry");
+        assert!(last_fat < first_dir);
+    }
+
+    /// A file that is still open can have clusters that are not in the FAT on the disk yet.
+    #[tokio::test]
+    async fn flush_saves_the_fat() {
+        let disk = formatted().await;
+        let free = free_clusters(&disk).await;
+        let fs = mount(&disk).await;
+        let mut file = fs.root_dir().create_file("a.bin").await.unwrap();
+        file.write_all(&[0xA5; 10 * CLUSTER]).await.unwrap();
+
+        fs.flush().await.unwrap();
+        let free_on_disk = free_clusters(&disk).await;
+        file.flush().await.unwrap();
+        assert_eq!(free_on_disk, free - 10);
+    }
+
+    /// The entry of cluster 341 on FAT12 has its first 4 bits in one block and the other 8 in the next.
+    #[tokio::test]
+    async fn an_entry_in_two_blocks_is_saved_whole() {
+        const LAST: usize = 341;
+        let disk = formatted_as(FatType::Fat12, 4 << 20).await;
+        let free = free_clusters(&disk).await;
+        // From cluster 2 to the one with the split entry
+        file_of(&disk, "a.bin", LAST - 1).await;
+        {
+            let fs = mount(&disk).await;
+            let mut file = fs.root_dir().open_file("a.bin").await.unwrap();
+            file.seek(SeekFrom::End(0)).await.unwrap();
+            RefCell::borrow_mut(&disk.writes).clear();
+            file.write_all(&[0xA5; CLUSTER]).await.unwrap();
+            // The power goes before it is flushed
+            core::mem::forget(file);
+        }
+
+        // Half of the link to the new cluster would point somewhere else
+        mount(&disk).await.root_dir().remove("a.bin").await.unwrap();
+        assert_eq!(free_clusters(&disk).await, free);
     }
 
     #[tokio::test]
