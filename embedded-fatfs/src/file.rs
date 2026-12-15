@@ -1,6 +1,6 @@
 use core::cmp;
 
-use crate::dir_entry::{DirEntryEditor, DIR_ENTRY_SIZE};
+use crate::dir_entry::{DirEntryEditor, FileAttributes, DIR_ENTRY_SIZE};
 use crate::error::Error;
 use crate::fs::{FileSystem, ReadWriteSeek};
 use crate::io::{IoBase, Read, Seek, SeekFrom, Write};
@@ -242,11 +242,45 @@ impl<'a, IO: ReadWriteSeek, TP, OCC> File<'a, IO, TP, OCC> {
         }
     }
 
-    fn size(&self) -> Option<u32> {
+    /// Returns the file's size, counting writes not flushed yet. `None` for a directory.
+    pub fn size(&self) -> Option<u32> {
         match self.context.entry {
             Some(ref e) => e.inner().size(),
             None => None,
         }
+    }
+
+    /// Returns the position the next read or write starts from.
+    pub fn offset(&self) -> u32 {
+        self.context.offset
+    }
+
+    /// Returns where the file's directory entry is, as
+    /// [`DirEntry::position`](crate::DirEntry::position) gives it. `None` for the root directory.
+    pub fn entry_position(&self) -> Option<u64> {
+        self.context.entry.as_ref().map(DirEntryEditor::pos)
+    }
+
+    /// Returns the file's attributes. `None` for the root directory.
+    pub fn attributes(&self) -> Option<FileAttributes> {
+        self.context.entry.as_ref().map(|e| e.inner().attributes())
+    }
+
+    /// Returns the file's creation date and time, as it will be flushed. `None` for the root
+    /// directory.
+    pub fn created(&self) -> Option<DateTime> {
+        self.context.entry.as_ref().map(|e| e.inner().created())
+    }
+
+    /// Returns the file's last access date, as it will be flushed. `None` for the root directory.
+    pub fn accessed(&self) -> Option<Date> {
+        self.context.entry.as_ref().map(|e| e.inner().accessed())
+    }
+
+    /// Returns the file's last modification date and time, as it will be flushed. `None` for the
+    /// root directory.
+    pub fn modified(&self) -> Option<DateTime> {
+        self.context.entry.as_ref().map(|e| e.inner().modified())
     }
 
     fn is_dir(&self) -> bool {

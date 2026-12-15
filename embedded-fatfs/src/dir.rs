@@ -808,6 +808,19 @@ impl<'a, IO: ReadWriteSeek, TP, OCC> DirIter<'a, IO, TP, OCC> {
             err: false,
         }
     }
+
+    /// Carries on from `offset` bytes into the directory, which should be where an entry's
+    /// records start or end, as [`DirEntry::offset_range`] gives them. Past the end of the
+    /// directory, there are no more entries.
+    ///
+    /// # Errors
+    ///
+    /// `Error::Io` will be returned if the underlying storage object returned an I/O error.
+    pub async fn seek(&mut self, offset: u64) -> Result<(), Error<IO::Error>> {
+        self.stream.seek(SeekFrom::Start(offset)).await?;
+        self.err = false;
+        Ok(())
+    }
 }
 
 impl<'a, IO: ReadWriteSeek, TP: TimeProvider, OCC> DirIter<'a, IO, TP, OCC> {

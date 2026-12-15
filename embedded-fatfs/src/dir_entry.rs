@@ -216,6 +216,10 @@ impl DirFileEntryData {
         self.attrs.contains(FileAttributes::DIRECTORY)
     }
 
+    pub(crate) fn attributes(&self) -> FileAttributes {
+        self.attrs
+    }
+
     fn is_file(&self) -> bool {
         !self.is_dir()
     }
@@ -228,15 +232,15 @@ impl DirFileEntryData {
         self.reserved_0 & (1 << 4) != 0
     }
 
-    fn created(&self) -> DateTime {
+    pub(crate) fn created(&self) -> DateTime {
         DateTime::decode(self.create_date, self.create_time_1, self.create_time_0)
     }
 
-    fn accessed(&self) -> Date {
+    pub(crate) fn accessed(&self) -> Date {
         Date::decode(self.access_date)
     }
 
-    fn modified(&self) -> DateTime {
+    pub(crate) fn modified(&self) -> DateTime {
         DateTime::decode(self.modify_date, self.modify_time, 0)
     }
 
@@ -637,6 +641,24 @@ impl<'a, IO: ReadWriteSeek, TP, OCC: OemCpConverter> DirEntry<'a, IO, TP, OCC> {
 
     pub(crate) fn is_same_entry(&self, other: &DirEntry<IO, TP, OCC>) -> bool {
         self.entry_pos == other.entry_pos
+    }
+
+    /// Returns where the entry's short name record is, in bytes from the start of the volume.
+    ///
+    /// Entries, and a `File`'s [`entry_position`](File::entry_position), are the same file or
+    /// directory when this matches. It changes when the entry is renamed.
+    #[must_use]
+    pub fn position(&self) -> u64 {
+        self.entry_pos
+    }
+
+    /// Returns where the entry's records, long name ones included, start and end in its
+    /// directory, in bytes.
+    ///
+    /// [`DirIter::seek`](crate::DirIter::seek) to the end lists the entries after this one.
+    #[must_use]
+    pub fn offset_range(&self) -> (u64, u64) {
+        self.offset_range
     }
 
     /// Returns `File` struct for this entry.
