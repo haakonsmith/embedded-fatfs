@@ -147,7 +147,7 @@ where
     };
     let new_cluster = match find_free_cluster(fat, fat_type, start_cluster, end_cluster).await {
         Ok(n) => n,
-        Err(_) if start_cluster > RESERVED_FAT_ENTRIES => {
+        Err(Error::NotEnoughSpace) if start_cluster > RESERVED_FAT_ENTRIES => {
             find_free_cluster(fat, fat_type, RESERVED_FAT_ENTRIES, start_cluster).await?
         }
         Err(e) => return Err(e),

@@ -8,12 +8,15 @@
 //! [`formatted_fs::MemDisk`] wraps a `Vec<u8>` as a block device whose buffer stays readable after `unmount` has
 //! consumed the filesystem.
 //!
+//! [`faulty_disk`] is a block device and a byte stream that fail a chosen call.
+//!
 //! [`verify::check`] is an independent reference checker: it reads a volume and reports what is wrong with it, deriving
 //! nothing from the code under test. If available, it also cross-checks with `fsck.fat` to ensure the image is also
 //! understood by other tools.
 
 #![allow(dead_code, unused_imports)]
 
+pub mod faulty_disk;
 pub mod formatted_fs;
 pub mod image;
 pub mod util;

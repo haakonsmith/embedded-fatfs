@@ -47,6 +47,17 @@ impl<IO: ReadWriteSeek, TP, OCC> DirRawStream<'_, IO, TP, OCC> {
             DirRawStream::Root(_) => None,
         }
     }
+
+    /// Returns `result`, and after an error gives up on changes to the directory's own entry that are not saved.
+    ///
+    /// These are only its times. The error ends the operation, which drops the stream, and that is not a bug in the
+    /// caller as dropping a file with unsaved changes is.
+    fn end_on_error<T>(&mut self, result: Result<T, Error<IO::Error>>) -> Result<T, Error<IO::Error>> {
+        if let (DirRawStream::File(file), Err(_)) = (self, &result) {
+            file.discard_entry_changes();
+        }
+        result
+    }
 }
 
 // Note: derive cannot be used because of invalid bounds. See: https://github.com/rust-lang/rust/issues/26925
@@ -65,43 +76,46 @@ impl<IO: ReadWriteSeek, TP, OCC> IoBase for DirRawStream<'_, IO, TP, OCC> {
 
 impl<IO: ReadWriteSeek, TP: TimeProvider, OCC> Read for DirRawStream<'_, IO, TP, OCC> {
     async fn read(&mut self, buf: &mut [u8]) -> Result<usize, Self::Error> {
-        match self {
-            DirRawStream::File(file) => {
-                let n = file.read(buf).await?;
+        let result = match self {
+            DirRawStream::File(file) => match file.read(buf).await {
                 // Only a chain that loops goes on past the limit, and without one it would be read forever
-                if n > 0 && file.offset() > MAX_DIR_ENTRIES * DIR_ENTRY_SIZE {
+                Ok(1..) if file.offset() > MAX_DIR_ENTRIES * DIR_ENTRY_SIZE => {
                     error!("The cluster chain of a directory is too long");
-                    return Err(Error::CorruptedFileSystem);
+                    Err(Error::CorruptedFileSystem)
                 }
-                Ok(n)
-            }
+                result => result,
+            },
             DirRawStream::Root(raw) => raw.read(buf).await,
-        }
+        };
+        self.end_on_error(result)
     }
 }
 
 impl<IO: ReadWriteSeek, TP: TimeProvider, OCC> Write for DirRawStream<'_, IO, TP, OCC> {
     async fn write(&mut self, buf: &[u8]) -> Result<usize, Self::Error> {
-        match self {
+        let result = match self {
             DirRawStream::File(file) => file.write(buf).await,
             DirRawStream::Root(raw) => raw.write(buf).await,
-        }
+        };
+        self.end_on_error(result)
     }
 
     async fn flush(&mut self) -> Result<(), Self::Error> {
-        match self {
+        let result = match self {
             DirRawStream::File(file) => file.flush().await,
             DirRawStream::Root(raw) => raw.flush().await,
-        }
+        };
+        self.end_on_error(result)
     }
 }
 
 impl<IO: ReadWriteSeek, TP, OCC> Seek for DirRawStream<'_, IO, TP, OCC> {
     async fn seek(&mut self, pos: SeekFrom) -> Result<u64, Self::Error> {
-        match self {
+        let result = match self {
             DirRawStream::File(file) => file.seek(pos).await,
             DirRawStream::Root(raw) => raw.seek(pos).await,
-        }
+        };
+        self.end_on_error(result)
     }
 }
 
@@ -376,7 +390,8 @@ impl<'a, IO: ReadWriteSeek, TP: TimeProvider, OCC: OemCpConverter> Dir<'a, IO, T
             // file does not exist - create it
             DirEntryOrShortName::ShortName(short_name) => {
                 let sfn_entry = parent.create_sfn_entry(short_name, FileAttributes::from_bits_truncate(0), None);
-                Ok(parent.write_entry(name, sfn_entry).await?.to_file())
+                let entry = self.fs.after_change(parent.write_entry(name, sfn_entry).await)?;
+                Ok(entry.to_file())
             }
             // file already exists - return it
             DirEntryOrShortName::DirEntry(e) => Ok(e.to_file()),
@@ -422,41 +437,46 @@ impl<'a, IO: ReadWriteSeek, TP: TimeProvider, OCC: OemCpConverter> Dir<'a, IO, T
             DirEntryOrShortName::ShortName(short_name) => {
                 // checked before anything is allocated
                 validate_long_name(name)?;
-                // alloc cluster for directory data
-                let cluster = self.fs.alloc_cluster(None, true).await?;
-                let dir = Dir::new(DirRawStream::File(File::new(Some(cluster), None, self.fs)), self.fs);
-                // create special entries "." and ".."
-                let dot_sfn = ShortNameGenerator::generate_dot();
-                let sfn_entry = e.create_sfn_entry(dot_sfn, FileAttributes::DIRECTORY, Some(cluster));
-                dir.write_records(Self::encode_lfn_utf16(""), sfn_entry).await?;
-                let dotdot_sfn = ShortNameGenerator::generate_dotdot();
-                // Per the spec, a ".." entry that points at the root directory point to cluster 0, not the root's actual cluster number.
-                //
-                // Microsoft FAT Specification heading 6.5 "Directory creation", pg. 27-28:
-                //
-                // > The second directory entry must have the directory name set to '..'. The contents of the
-                // > DIR_FstClusLO and DIR_FstClusHI fields must be the same as that of the parent of the current
-                // > directory. If the parent of the current directory is the root directory (see below), the
-                // > DIR_FstClusLO and DIR_FstClusHI contents must be set to 0.
-                //
-                let parent_cluster = e.stream.first_cluster().filter(|&c| !self.fs.is_root_dir(c));
-                let sfn_entry = e.create_sfn_entry(dotdot_sfn, FileAttributes::DIRECTORY, parent_cluster);
-                dir.write_records(Self::encode_lfn_utf16(""), sfn_entry).await?;
-                // create entry in parent directory, last so a power loss never leaves a directory without "." and ".."
-                let sfn_entry = e.create_sfn_entry(short_name, FileAttributes::DIRECTORY, Some(cluster));
-                match e.write_entry(name, sfn_entry).await {
-                    Ok(entry) => Ok(entry.to_dir()),
-                    // The short name record is written last and did not fit, so nothing points at the cluster
-                    Err(Error::NotEnoughSpace) => {
-                        self.fs.free_cluster_chain(cluster).await?;
-                        Err(Error::NotEnoughSpace)
-                    }
-                    // The entry can be on the disk despite the error, so the cluster must stay allocated
-                    Err(err) => Err(err),
-                }
+                self.fs.after_change(e.create_dir_internal(name, short_name).await)
             }
             // directory already exists - return it
             DirEntryOrShortName::DirEntry(e) => Ok(e.to_dir()),
+        }
+    }
+
+    /// Creates a directory in this one, where nothing has this name yet.
+    async fn create_dir_internal(&self, name: &str, short_name: [u8; SFN_SIZE]) -> Result<Self, Error<IO::Error>> {
+        // alloc cluster for directory data
+        let cluster = self.fs.alloc_cluster(None, true).await?;
+        let dir = Dir::new(DirRawStream::File(File::new(Some(cluster), None, self.fs)), self.fs);
+        // create special entries "." and ".."
+        let dot_sfn = ShortNameGenerator::generate_dot();
+        let sfn_entry = self.create_sfn_entry(dot_sfn, FileAttributes::DIRECTORY, Some(cluster));
+        dir.write_records(Self::encode_lfn_utf16(""), sfn_entry).await?;
+        let dotdot_sfn = ShortNameGenerator::generate_dotdot();
+        // Per the spec, a ".." entry that points at the root directory point to cluster 0, not the root's actual cluster number.
+        //
+        // Microsoft FAT Specification heading 6.5 "Directory creation", pg. 27-28:
+        //
+        // > The second directory entry must have the directory name set to '..'. The contents of the
+        // > DIR_FstClusLO and DIR_FstClusHI fields must be the same as that of the parent of the current
+        // > directory. If the parent of the current directory is the root directory (see below), the
+        // > DIR_FstClusLO and DIR_FstClusHI contents must be set to 0.
+        //
+        let parent_cluster = self.stream.first_cluster().filter(|&c| !self.fs.is_root_dir(c));
+        let sfn_entry = self.create_sfn_entry(dotdot_sfn, FileAttributes::DIRECTORY, parent_cluster);
+        dir.write_records(Self::encode_lfn_utf16(""), sfn_entry).await?;
+        // create entry in parent directory, last so a power loss never leaves a directory without "." and ".."
+        let sfn_entry = self.create_sfn_entry(short_name, FileAttributes::DIRECTORY, Some(cluster));
+        match self.write_entry(name, sfn_entry).await {
+            Ok(entry) => Ok(entry.to_dir()),
+            // The short name record is written last and did not fit, so nothing points at the cluster
+            Err(Error::NotEnoughSpace) => {
+                self.fs.free_cluster_chain(cluster).await?;
+                Err(Error::NotEnoughSpace)
+            }
+            // The entry can be on the disk despite the error, so the cluster must stay allocated
+            Err(err) => Err(err),
         }
     }
 
@@ -517,9 +537,13 @@ impl<'a, IO: ReadWriteSeek, TP: TimeProvider, OCC: OemCpConverter> Dir<'a, IO, T
         if e.is_dir() && !e.to_dir().is_empty().await? {
             return Err(Error::DirectoryIsNotEmpty);
         }
+        self.fs.after_change(parent.remove_internal(&e).await)
+    }
+
+    async fn remove_internal(&self, e: &DirEntry<'_, IO, TP, OCC>) -> Result<(), Error<IO::Error>> {
         // free long and short name entries first: if freeing the chain fails part way, the
         // remaining clusters are only leaked instead of still being referenced by a live entry
-        parent.delete_records(e.offset_range).await?;
+        self.delete_records(e.offset_range).await?;
         // free data
         if let Some(n) = e.first_cluster() {
             self.fs.free_cluster_chain(n).await?;
@@ -585,7 +609,8 @@ impl<'a, IO: ReadWriteSeek, TP: TimeProvider, OCC: OemCpConverter> Dir<'a, IO, T
             }
         }
 
-        e_src.rename_internal(split_src.0, &e_dst, split_dst.0).await
+        let result = e_src.rename_internal(split_src.0, &e_dst, split_dst.0).await;
+        self.fs.after_change(result)
     }
 
     /// Whether this is the directory that starts at `cluster`, or is anywhere inside it.
@@ -643,10 +668,14 @@ impl<'a, IO: ReadWriteSeek, TP: TimeProvider, OCC: OemCpConverter> Dir<'a, IO, T
                     return Ok(());
                 }
                 // destination file exists and it is not the same as source file - fail
-                return Err(Error::AlreadyExists);
+                if !e.is_half_renamed_to(dst_e) {
+                    return Err(Error::AlreadyExists);
+                }
+                // An earlier rename was interrupted, so only the rest of it is left to do
+                None
             }
             // destionation file does not exist, short name has been generated
-            DirEntryOrShortName::ShortName(short_name) => short_name,
+            DirEntryOrShortName::ShortName(short_name) => Some(short_name),
         };
         // A directory inside itself could not be reached from the root any more. A new name in the same directory cannot
         // do that.
@@ -669,27 +698,61 @@ impl<'a, IO: ReadWriteSeek, TP: TimeProvider, OCC: OemCpConverter> Dir<'a, IO, T
         };
         // Save the new directory entry before the old one is freed. If the destination has no space, the error leaves
         // the old entry as it was. An interruption between the two steps leaves two entries for the same clusters,
-        // which a disk check can repair, instead of no entry and lost clusters.
-        let sfn_entry = e.data.renamed(short_name);
-        dst_dir.write_entry(dst_name, sfn_entry).await?;
-        // free long and short name entries
-        self.delete_records(e.offset_range).await?;
-
-        // Like in `create_dir`, a ".." entry that points to the root directory contains cluster 0.
-        if let Some(dotdot_entry) = dotdot_entry {
-            let fat_type = self.fs.fat_type();
-            let parent_cluster = dst_dir.stream.first_cluster().filter(|&c| !self.fs.is_root_dir(c));
-            if dotdot_entry.data.first_cluster(fat_type) != parent_cluster {
-                let mut dotdot_data = dotdot_entry.data.clone();
-                dotdot_data.set_first_cluster(parent_cluster, fat_type);
-                let mut disk = self.fs.disk.borrow_mut();
-                disk.seek(SeekFrom::Start(dotdot_entry.entry_pos)).await?;
-                dotdot_data.serialize(&mut *disk).await?;
+        // which a disk check can repair, instead of no entry and lost clusters. The old entry goes last, so as long as
+        // it is there the rename can be repeated or undone.
+        let renamed = async {
+            if let Some(short_name) = short_name {
+                dst_dir.write_entry(dst_name, e.data.renamed(short_name)).await?;
+            }
+            if let Some(ref dotdot_entry) = dotdot_entry {
+                if dotdot_entry.first_cluster() != dst_dir.cluster_for_dotdot() {
+                    dst_dir.write_as_parent(dotdot_entry).await?;
+                }
+            }
+            // free long and short name entries
+            self.delete_records(e.offset_range).await
+        }
+        .await;
+        if let Err(err) = renamed {
+            // A call that failed can have changed the disk all the same, so look at which entries there are
+            match self.find_entry(src_name, None, None).await {
+                Ok(ref found) if found.is_same_entry(&e) => {
+                    // Two entries for the same clusters must not stay: removing one would free the clusters of both
+                    if let Some(ref dotdot_entry) = dotdot_entry {
+                        self.write_as_parent(dotdot_entry).await?;
+                    }
+                    match dst_dir.find_entry(dst_name, None, None).await {
+                        Ok(new) => dst_dir.delete_records(new.offset_range).await?,
+                        Err(Error::NotFound) => {}
+                        Err(err) => return Err(err),
+                    }
+                    self.fs.disk.borrow_mut().flush().await?;
+                    return Err(err);
+                }
+                // The old entry is gone, so the rename is done. What can be left is its long name.
+                Err(Error::NotFound) => self.delete_records(e.offset_range).await?,
+                _ => return Err(err),
             }
         }
 
         // rename requires a flush (no async drop :()
         self.fs.disk.borrow_mut().flush().await?;
+        Ok(())
+    }
+
+    /// The cluster of this directory as a ".." entry holds it. Like in `create_dir`, it is none for the root directory.
+    fn cluster_for_dotdot(&self) -> Option<u32> {
+        self.stream.first_cluster().filter(|&c| !self.fs.is_root_dir(c))
+    }
+
+    /// Makes the ".." entry of another directory point to this one.
+    async fn write_as_parent(&self, dotdot_entry: &DirEntry<'_, IO, TP, OCC>) -> Result<(), Error<IO::Error>> {
+        let mut data = dotdot_entry.data.clone();
+        data.set_first_cluster(self.cluster_for_dotdot(), self.fs.fat_type());
+        self.fs.set_dirty_flag(true).await?;
+        let mut disk = self.fs.disk.borrow_mut();
+        disk.seek(SeekFrom::Start(dotdot_entry.entry_pos)).await?;
+        data.serialize(&mut *disk).await?;
         Ok(())
     }
 
@@ -706,7 +769,7 @@ impl<'a, IO: ReadWriteSeek, TP: TimeProvider, OCC: OemCpConverter> Dir<'a, IO, T
                     first_free = i;
                 }
                 if first_free + num_entries > MAX_DIR_ENTRIES {
-                    return Err(Error::NotEnoughSpace);
+                    return stream.end_on_error(Err(Error::NotEnoughSpace));
                 }
                 let pos = u64::from(first_free * DIR_ENTRY_SIZE);
                 stream.seek(io::SeekFrom::Start(pos)).await?;
@@ -756,14 +819,19 @@ impl<'a, IO: ReadWriteSeek, TP: TimeProvider, OCC: OemCpConverter> Dir<'a, IO, T
     }
 
     /// Marks the records from `start` up to `end`, in bytes into this directory, as deleted.
+    ///
+    /// This goes from the last one, the SFN record, to the first. An interruption then leaves LFN records that belong to
+    /// nothing, and not a file that has lost its long name.
     async fn delete_records(&self, (start, end): (u64, u64)) -> Result<(), Error<IO::Error>> {
         let mut stream = self.stream.clone();
-        stream.seek(SeekFrom::Start(start)).await?;
-        for _ in 0..(end - start) / u64::from(DIR_ENTRY_SIZE) {
+        let mut pos = end;
+        while pos > start {
+            pos -= u64::from(DIR_ENTRY_SIZE);
+            stream.seek(SeekFrom::Start(pos)).await?;
             let mut data = DirEntryData::deserialize(&mut stream).await?;
             trace!("removing dir entry {:?}", data);
             data.set_deleted();
-            stream.seek(SeekFrom::Current(-i64::from(DIR_ENTRY_SIZE))).await?;
+            stream.seek(SeekFrom::Start(pos)).await?;
             data.serialize(&mut stream).await?;
         }
         stream.flush().await

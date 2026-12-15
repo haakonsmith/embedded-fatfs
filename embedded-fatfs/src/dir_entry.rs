@@ -14,7 +14,7 @@ use crate::dir::{Dir, DirRawStream};
 use crate::error::{Error, IoError, ReadExactError};
 use crate::file::File;
 use crate::fs::{FatType, FileSystem, OemCpConverter, ReadWriteSeek};
-use crate::io::{self, Read, ReadLeExt, Write, WriteLeExt};
+use crate::io::{self, Read, ReadLeExt, Write};
 use crate::time::{Date, DateTime};
 use crate::FileContext;
 
@@ -260,21 +260,27 @@ impl DirFileEntryData {
         self.modify_time = date_time.time.encode().0;
     }
 
+    pub(crate) fn to_bytes(&self) -> [u8; DIR_ENTRY_SIZE as usize] {
+        let mut bytes = [0; DIR_ENTRY_SIZE as usize];
+        bytes[..11].copy_from_slice(&self.name);
+        bytes[11] = self.attrs.bits();
+        bytes[12] = self.reserved_0;
+        bytes[13] = self.create_time_0;
+        bytes[14..16].copy_from_slice(&self.create_time_1.to_le_bytes());
+        bytes[16..18].copy_from_slice(&self.create_date.to_le_bytes());
+        bytes[18..20].copy_from_slice(&self.access_date.to_le_bytes());
+        bytes[20..22].copy_from_slice(&self.first_cluster_hi.to_le_bytes());
+        bytes[22..24].copy_from_slice(&self.modify_time.to_le_bytes());
+        bytes[24..26].copy_from_slice(&self.modify_date.to_le_bytes());
+        bytes[26..28].copy_from_slice(&self.first_cluster_lo.to_le_bytes());
+        bytes[28..].copy_from_slice(&self.size.to_le_bytes());
+        bytes
+    }
+
+    /// Writes the entry in one call, so an error or a power loss never leaves one that is part old and part new.
     pub(crate) async fn serialize<W: Write>(&self, wrt: &mut W) -> Result<(), W::Error> {
-        wrt.write_all(&self.name).await?;
-        wrt.write_u8(self.attrs.bits()).await?;
-        wrt.write_u8(self.reserved_0).await?;
-        wrt.write_u8(self.create_time_0).await?;
-        wrt.write_u16_le(self.create_time_1).await?;
-        wrt.write_u16_le(self.create_date).await?;
-        wrt.write_u16_le(self.access_date).await?;
-        wrt.write_u16_le(self.first_cluster_hi).await?;
-        wrt.write_u16_le(self.modify_time).await?;
-        wrt.write_u16_le(self.modify_date).await?;
-        wrt.write_u16_le(self.first_cluster_lo).await?;
-        wrt.write_u32_le(self.size).await?;
-        wrt.flush().await?;
-        Ok(())
+        wrt.write_all(&self.to_bytes()).await?;
+        wrt.flush().await
     }
 
     pub(crate) fn is_deleted(&self) -> bool {
@@ -291,6 +297,12 @@ impl DirFileEntryData {
 
     pub(crate) fn is_volume(&self) -> bool {
         self.attrs.contains(FileAttributes::VOLUME_ID)
+    }
+}
+
+fn copy_units(bytes: &mut [u8], units: &[u16]) {
+    for (dst, src) in bytes.chunks_exact_mut(2).zip(units) {
+        dst.copy_from_slice(&src.to_le_bytes());
     }
 }
 
@@ -331,23 +343,23 @@ impl DirLfnEntryData {
         lfn_part[11..13].copy_from_slice(&self.name_2);
     }
 
+    fn to_bytes(&self) -> [u8; DIR_ENTRY_SIZE as usize] {
+        let mut bytes = [0; DIR_ENTRY_SIZE as usize];
+        bytes[0] = self.order;
+        copy_units(&mut bytes[1..11], &self.name_0);
+        bytes[11] = self.attrs.bits();
+        bytes[12] = self.entry_type;
+        bytes[13] = self.checksum;
+        copy_units(&mut bytes[14..26], &self.name_1);
+        bytes[26..28].copy_from_slice(&self.reserved_0.to_le_bytes());
+        copy_units(&mut bytes[28..], &self.name_2);
+        bytes
+    }
+
+    /// Writes the entry in one call, like [`DirFileEntryData::serialize`].
     pub(crate) async fn serialize<W: Write>(&self, wrt: &mut W) -> Result<(), W::Error> {
-        wrt.write_u8(self.order).await?;
-        for ch in &self.name_0 {
-            wrt.write_u16_le(*ch).await?;
-        }
-        wrt.write_u8(self.attrs.bits()).await?;
-        wrt.write_u8(self.entry_type).await?;
-        wrt.write_u8(self.checksum).await?;
-        for ch in &self.name_1 {
-            wrt.write_u16_le(*ch).await?;
-        }
-        wrt.write_u16_le(self.reserved_0).await?;
-        for ch in &self.name_2 {
-            wrt.write_u16_le(*ch).await?;
-        }
-        wrt.flush().await?;
-        Ok(())
+        wrt.write_all(&self.to_bytes()).await?;
+        wrt.flush().await
     }
 
     pub(crate) fn order(&self) -> u8 {
@@ -496,6 +508,10 @@ impl DirEntryEditor {
         self.dirty
     }
 
+    pub(crate) fn discard_changes(&mut self) {
+        self.dirty = false;
+    }
+
     pub(crate) fn set_first_cluster(&mut self, first_cluster: Option<u32>, fat_type: FatType) {
         if first_cluster != self.data.first_cluster(fat_type) {
             self.data.set_first_cluster(first_cluster, fat_type);
@@ -642,6 +658,14 @@ impl<'a, IO: ReadWriteSeek, TP, OCC: OemCpConverter> DirEntry<'a, IO, TP, OCC> {
 
     pub(crate) fn is_same_entry(&self, other: &DirEntry<IO, TP, OCC>) -> bool {
         self.entry_pos == other.entry_pos
+    }
+
+    /// Whether `new` is another entry for the same clusters, as a rename that was interrupted leaves.
+    pub(crate) fn is_half_renamed_to(&self, new: &DirEntry<IO, TP, OCC>) -> bool {
+        self.first_cluster().is_some()
+            && self.first_cluster() == new.first_cluster()
+            && self.is_dir() == new.is_dir()
+            && self.data.size() == new.data.size()
     }
 
     /// Returns where the entry's short name record is, in bytes from the start of the volume.

@@ -229,13 +229,13 @@ impl FsInfoSector {
         }
     }
 
-    /// Updates the free cluster count, if it is known. `map_fn` returns `None` when the change shows that the count was
-    /// wrong, and then it is not known any more.
+    /// Updates the free cluster count, if it is known. `map_fn` returns `None` when it is not any more, because the
+    /// change shows that the count was wrong or because of an error part way through the change.
     fn map_free_clusters(&mut self, map_fn: impl Fn(u32) -> Option<u32>) {
         if let Some(n) = self.free_cluster_count {
             self.free_cluster_count = map_fn(n);
             if self.free_cluster_count.is_none() {
-                warn!("free_cluster_count ({}) in fs_info was wrong", n);
+                warn!("free_cluster_count ({}) in fs_info is not right any more", n);
             }
             self.dirty = true;
         }
@@ -343,7 +343,10 @@ pub struct FileSystem<IO: Read + Write + Seek, TP, OCC> {
     root_dir_sectors: u32,
     total_clusters: u32,
     fs_info: RefCell<FsInfoSector>,
-    current_status_flags: Cell<FsStatusFlags>,
+    /// The flags on the disk, or `None` after an error while they were written
+    current_status_flags: Cell<Option<FsStatusFlags>>,
+    /// Whether an error can have left something for a disk check to repair
+    needs_check: Cell<bool>,
 }
 
 /// The underlying storage device
@@ -434,7 +437,8 @@ impl<IO: ReadWriteSeek, TP, OCC> FileSystem<IO, TP, OCC> {
             root_dir_sectors,
             total_clusters,
             fs_info: RefCell::new(fs_info),
-            current_status_flags: Cell::new(status_flags),
+            current_status_flags: Cell::new(Some(status_flags)),
+            needs_check: Cell::new(false),
         })
     }
 
@@ -531,22 +535,28 @@ impl<IO: ReadWriteSeek, TP, OCC> FileSystem<IO, TP, OCC> {
     }
 
     pub(crate) async fn truncate_cluster_chain(&self, cluster: u32) -> Result<(), Error<IO::Error>> {
-        let mut iter = self.cluster_iter(cluster);
-        let num_free = iter.truncate().await?;
-        self.add_free_clusters(num_free);
-        Ok(())
+        let freed = self.cluster_iter(cluster).truncate().await;
+        self.count_freed_clusters(freed)
     }
 
     pub(crate) async fn free_cluster_chain(&self, cluster: u32) -> Result<(), Error<IO::Error>> {
-        let mut iter = self.cluster_iter(cluster);
-        let num_free = iter.free().await?;
-        self.add_free_clusters(num_free);
-        Ok(())
+        let freed = self.cluster_iter(cluster).free().await;
+        self.count_freed_clusters(freed)
     }
 
-    fn add_free_clusters(&self, num_free: u32) {
+    fn count_freed_clusters(&self, freed: Result<u32, Error<IO::Error>>) -> Result<(), Error<IO::Error>> {
         let mut fs_info = self.fs_info.borrow_mut();
-        fs_info.map_free_clusters(|n| n.checked_add(num_free).filter(|&n| n <= self.total_clusters));
+        match freed {
+            Ok(num_free) => {
+                fs_info.map_free_clusters(|n| n.checked_add(num_free).filter(|&n| n <= self.total_clusters));
+                Ok(())
+            }
+            Err(err) => {
+                // Some of them can be free by now
+                fs_info.map_free_clusters(|_| None);
+                Err(err)
+            }
+        }
     }
 
     pub(crate) async fn alloc_cluster(&self, prev_cluster: Option<u32>, zero: bool) -> Result<u32, Error<IO::Error>> {
@@ -554,13 +564,24 @@ impl<IO: ReadWriteSeek, TP, OCC> FileSystem<IO, TP, OCC> {
         let hint = self.fs_info.borrow().next_free_cluster;
         let cluster = {
             let mut fat = self.fat_slice();
-            alloc_cluster(&mut fat, self.fat_type, hint, self.total_clusters).await?
+            alloc_cluster(&mut fat, self.fat_type, hint, self.total_clusters).await
         };
-        {
+        let cluster = {
             let mut fs_info = self.fs_info.borrow_mut();
-            fs_info.set_next_free_cluster(cluster + 1);
-            fs_info.map_free_clusters(|n| n.checked_sub(1));
-        }
+            match cluster {
+                Ok(cluster) => {
+                    fs_info.set_next_free_cluster(cluster + 1);
+                    fs_info.map_free_clusters(|n| n.checked_sub(1));
+                    cluster
+                }
+                Err(Error::NotEnoughSpace) => return Err(Error::NotEnoughSpace),
+                Err(err) => {
+                    // It can be allocated in the FAT despite the error
+                    fs_info.map_free_clusters(|_| None);
+                    return Err(err);
+                }
+            }
+        };
         if zero {
             let offset = self.offset_from_cluster(cluster)?;
             let mut disk = self.disk.borrow_mut();
@@ -619,9 +640,7 @@ impl<IO: ReadWriteSeek, TP, OCC> FileSystem<IO, TP, OCC> {
         Ok(free_cluster_count)
     }
 
-    /// Unmounts the filesystem.
-    ///
-    /// Updates the FS Information Sector if needed.
+    /// Unmounts the filesystem, like [`flush`](Self::flush).
     ///
     /// # Errors
     ///
@@ -634,10 +653,31 @@ impl<IO: ReadWriteSeek, TP, OCC> FileSystem<IO, TP, OCC> {
     ///
     /// Updates the FS Information Sector if needed and clears
     /// the dirty flag.
+    ///
+    /// The flag stays set if the volume was dirty when it was mounted, or if a change to it failed with an error since
+    /// then, even if it worked when it was repeated. Such an error can leave clusters that belong to no file, which
+    /// take up space but damage nothing. Only a disk check finds these, and clears the flag.
+    ///
+    /// # Errors
+    ///
+    /// `Error::Io` will be returned if the underlying storage object returned an I/O error.
     pub async fn flush(&self) -> Result<(), Error<IO::Error>> {
         self.flush_fs_info().await?;
+        // Everything must be on the disk before the flag is cleared, and also if it is not
+        self.disk.borrow_mut().flush().await?;
         self.set_dirty_flag(false).await?;
         Ok(())
+    }
+
+    /// Passes on the result of a change to the volume, and remembers an error that can have left it half done.
+    pub(crate) fn after_change<T>(&self, result: Result<T, Error<IO::Error>>) -> Result<T, Error<IO::Error>> {
+        if let Err(Error::Io(_) | Error::UnexpectedEof | Error::CorruptedFileSystem) = result {
+            // The volume is marked dirty before anything on it changes, so if it is not, nothing did
+            if self.current_status_flags.get().is_some_and(|flags| flags.dirty) {
+                self.needs_check.set(true);
+            }
+        }
+        result
     }
 
     async fn flush_fs_info(&self) -> Result<(), Error<IO::Error>> {
@@ -655,10 +695,9 @@ impl<IO: ReadWriteSeek, TP, OCC> FileSystem<IO, TP, OCC> {
     pub(crate) async fn set_dirty_flag(&self, dirty: bool) -> Result<(), IO::Error> {
         // Do not overwrite flags read from BPB on mount
         let mut flags = self.bpb.status_flags();
-        flags.dirty |= dirty;
+        flags.dirty |= dirty || self.needs_check.get();
         // Check if flags has changed
-        let current_flags = self.current_status_flags.get();
-        if flags == current_flags {
+        if self.current_status_flags.get() == Some(flags) {
             // Nothing to do
             return Ok(());
         }
@@ -678,6 +717,8 @@ impl<IO: ReadWriteSeek, TP, OCC> FileSystem<IO, TP, OCC> {
             sector if self.fat_type() == FatType::Fat32 => Some(self.offset_from_sector(sector) + offset),
             _ => None,
         };
+        // An error from here on can leave either the old or the new flags on the disk
+        self.current_status_flags.set(None);
         let mut disk = self.disk.borrow_mut();
         disk.seek(io::SeekFrom::Start(offset)).await?;
         disk.write_u8(encoded).await?;
@@ -686,7 +727,7 @@ impl<IO: ReadWriteSeek, TP, OCC> FileSystem<IO, TP, OCC> {
             disk.write_u8(encoded).await?;
         }
         disk.flush().await?;
-        self.current_status_flags.set(flags);
+        self.current_status_flags.set(Some(flags));
         Ok(())
     }
 
@@ -770,7 +811,7 @@ impl<IO: ReadWriteSeek, TP: TimeProvider, OCC: OemCpConverter> FileSystem<IO, TP
 /// `Drop` implementation tries to unmount the filesystem when dropping.
 impl<IO: Read + Write + Seek, TP, OCC> Drop for FileSystem<IO, TP, OCC> {
     fn drop(&mut self) {
-        if self.current_status_flags.get().dirty {
+        if self.current_status_flags.get().map_or(true, |flags| flags.dirty) {
             warn!("Dropping FileSytem without unmount");
         }
     }
@@ -792,7 +833,7 @@ impl<IO: ReadWriteSeek, TP, OCC> Read for FsIoAdapter<'_, IO, TP, OCC> {
 
 impl<IO: ReadWriteSeek, TP, OCC> Write for FsIoAdapter<'_, IO, TP, OCC> {
     async fn write(&mut self, buf: &[u8]) -> Result<usize, Self::Error> {
-        if !self.fs.current_status_flags.get().dirty {
+        if !self.fs.current_status_flags.get().is_some_and(|flags| flags.dirty) {
             // Marked before the volume changes, so a power loss never leaves it changed but marked clean. That moves
             // the disk, so move it back.
             let pos = self.fs.disk.borrow_mut().seek(SeekFrom::Current(0)).await?;
@@ -1252,12 +1293,13 @@ pub async fn format_volume<S: ReadWriteSeek>(
     if boot.validate::<S::Error>().is_err() {
         return Err(Error::InvalidInput);
     }
-    boot.serialize(storage).await?;
-    // Make sure entire logical sector is updated (serialize method always writes 512 bytes)
-    let bytes_per_sector = boot.bpb.bytes_per_sector;
-    write_zeros_until_end_of_sector(storage, bytes_per_sector).await?;
-
     let bpb = &boot.bpb;
+    let bytes_per_sector = bpb.bytes_per_sector;
+    // The boot sector makes this a volume, so it is written last. Until then there must not be one, as an interruption
+    // would leave a volume with whatever was on the storage before as its FAT and root directory.
+    write_zeros(storage, u64::from(bytes_per_sector)).await?;
+    storage.flush().await?;
+
     if bpb.is_fat32() {
         // FSInfo sector
         let fs_info_sector = FsInfoSector {
@@ -1269,13 +1311,6 @@ pub async fn format_volume<S: ReadWriteSeek>(
             .seek(SeekFrom::Start(bpb.bytes_from_sectors(bpb.fs_info_sector())))
             .await?;
         fs_info_sector.serialize(storage).await?;
-        write_zeros_until_end_of_sector(storage, bytes_per_sector).await?;
-
-        // backup boot sector
-        storage
-            .seek(SeekFrom::Start(bpb.bytes_from_sectors(bpb.backup_boot_sector())))
-            .await?;
-        boot.serialize(storage).await?;
         write_zeros_until_end_of_sector(storage, bytes_per_sector).await?;
     }
 
@@ -1318,6 +1353,20 @@ pub async fn format_volume<S: ReadWriteSeek>(
         let volume_entry = DirFileEntryData::new(volume_label, FileAttributes::VOLUME_ID);
         volume_entry.serialize(storage).await?;
     }
+    storage.flush().await?;
+
+    if bpb.is_fat32() {
+        // backup boot sector
+        storage
+            .seek(SeekFrom::Start(bpb.bytes_from_sectors(bpb.backup_boot_sector())))
+            .await?;
+        boot.serialize(storage).await?;
+        write_zeros_until_end_of_sector(storage, bytes_per_sector).await?;
+    }
+    storage.seek(SeekFrom::Start(0)).await?;
+    boot.serialize(storage).await?;
+    // Make sure entire logical sector is updated (serialize method always writes 512 bytes)
+    write_zeros_until_end_of_sector(storage, bytes_per_sector).await?;
 
     storage.flush().await?;
     storage.seek(SeekFrom::Start(0)).await?;

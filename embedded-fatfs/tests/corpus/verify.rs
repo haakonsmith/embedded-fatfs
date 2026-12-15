@@ -342,10 +342,14 @@ impl Walker<'_> {
                 break;
             }
             if entry[0] == dirent::DELETED {
-                pending_lfn.clear();
+                self.report_orphans(path, &mut pending_lfn);
                 continue;
             }
             if entry[dirent::ATTRS] == dirent::ATTR_LFN {
+                // A long name starts here, so the records before it belong to no entry
+                if entry[0] & 0x40 != 0 {
+                    self.report_orphans(path, &mut pending_lfn);
+                }
                 pending_lfn.push(slot);
                 continue;
             }
@@ -435,10 +439,14 @@ impl Walker<'_> {
             }
         }
 
-        for off in pending_lfn {
+        self.report_orphans(path, &mut pending_lfn);
+    }
+
+    fn report_orphans(&mut self, path: &str, lfn_records: &mut Vec<u64>) {
+        for offset in lfn_records.drain(..) {
             self.problems.push(Problem::OrphanLfn {
                 path: path.to_string(),
-                offset: off,
+                offset,
             });
         }
     }

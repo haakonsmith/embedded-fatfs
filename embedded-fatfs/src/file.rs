@@ -90,10 +90,7 @@ impl<'a, IO: ReadWriteSeek, TP, OCC> File<'a, IO, TP, OCC> {
             disk.read_exact(&mut on_disk).await?;
         }
 
-        let mut expected = [0u8; DIR_ENTRY_SIZE as usize];
-        // The buffer holds exactly one entry, so this write cannot fail.
-        editor.inner().serialize(&mut &mut expected[..]).await.ok();
-        if expected != on_disk {
+        if editor.inner().to_bytes() != on_disk {
             return Err(Error::InvalidInput);
         }
 
@@ -114,6 +111,11 @@ impl<'a, IO: ReadWriteSeek, TP, OCC> File<'a, IO, TP, OCC> {
     ///
     /// Will panic if this is the root directory.
     pub async fn truncate(&mut self) -> Result<(), Error<IO::Error>> {
+        let result = self.truncate_internal().await;
+        self.fs.after_change(result)
+    }
+
+    async fn truncate_internal(&mut self) -> Result<(), Error<IO::Error>> {
         trace!("File::truncate");
         if let Some(ref mut e) = self.context.entry {
             e.set_size(self.context.offset);
@@ -210,6 +212,12 @@ impl<'a, IO: ReadWriteSeek, TP, OCC> File<'a, IO, TP, OCC> {
             e.flush(self.fs).await?;
         }
         Ok(())
+    }
+
+    pub(crate) fn discard_entry_changes(&mut self) {
+        if let Some(ref mut e) = self.context.entry {
+            e.discard_changes();
+        }
     }
 
     /// Sets date and time of creation for this file.
@@ -310,10 +318,13 @@ impl<'a, IO: ReadWriteSeek, TP, OCC> File<'a, IO, TP, OCC> {
     }
 
     async fn flush(&mut self) -> Result<(), Error<IO::Error>> {
-        self.flush_dir_entry().await?;
-        let mut disk = self.fs.disk.borrow_mut();
-        disk.flush().await?;
-        Ok(())
+        let result = async {
+            self.flush_dir_entry().await?;
+            self.fs.disk.borrow_mut().flush().await?;
+            Ok(())
+        }
+        .await;
+        self.fs.after_change(result)
     }
 }
 
@@ -428,6 +439,17 @@ impl<IO: ReadWriteSeek, TP: TimeProvider, OCC> Read for File<'_, IO, TP, OCC> {
 
 impl<IO: ReadWriteSeek, TP: TimeProvider, OCC> Write for File<'_, IO, TP, OCC> {
     async fn write(&mut self, buf: &[u8]) -> Result<usize, Self::Error> {
+        let result = self.write_internal(buf).await;
+        self.fs.after_change(result)
+    }
+
+    async fn flush(&mut self) -> Result<(), Self::Error> {
+        Self::flush(self).await
+    }
+}
+
+impl<IO: ReadWriteSeek, TP: TimeProvider, OCC> File<'_, IO, TP, OCC> {
+    async fn write_internal(&mut self, buf: &[u8]) -> Result<usize, Error<IO::Error>> {
         trace!("File::write");
         let cluster_size = self.fs.cluster_size();
         let offset_in_cluster = self.context.offset % cluster_size;
@@ -501,10 +523,6 @@ impl<IO: ReadWriteSeek, TP: TimeProvider, OCC> Write for File<'_, IO, TP, OCC> {
         self.context.current_cluster = Some(current_cluster);
         self.update_dir_entry_after_write();
         Ok(written_bytes)
-    }
-
-    async fn flush(&mut self) -> Result<(), Self::Error> {
-        Self::flush(self).await
     }
 }
 

@@ -4,3 +4,7 @@ resolver = "2"
 members = ["embedded-fatfs", "block-device-driver", "block-device-adapters", "embedded-partitions", "sdspi"]
 # exclude embedded examples because cargo doesn't do well with multi-arch workspaces
 exclude = ["examples/esp-spi", "examples/rp2040"]
+
+# tests/io_faults.rs runs each operation thousands of times, which takes minutes without any optimization
+[profile.test]
+opt-level = 1
